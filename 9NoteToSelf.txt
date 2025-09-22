@@ -1,0 +1,50 @@
+Using run.py to run code conveniently
+Run your pipeline, running python code in run.py
+
+In PowerShell, from the project root:
+
+pip install -r requirements.txt        # install once
+python run.py data                     # downloads daily data, builds weekly prices
+python run.py features                 # builds the 4 features
+python run.py test                     # runs the schema test (expect: 1 passed)
+
+
+Optional UI preview: 
+python run.py ui
+
+What you should see created:
+
+data_raw\ohlcv.parquet (raw daily)
+
+data_proc\prices.parquet (weekly Adj Close)
+
+features\features.parquet (your 4 features)
+
+Test output: 1 passed
+
+
+Using Makefile:
+Run your pipeline
+pip install -r requirements.txt
+make data
+make features
+make test
+make ui    # optional
+
+
+
+
+Step-by-step to run Day 2
+# 1) Ensure Day-1 files exist
+python run.py data
+python run.py features
+
+# 2) Run baselines
+python run.py baselines
+
+# 3) Inspect outputs
+dir artifacts
+# -> weights_baseline_EW.csv, weights_baseline_MOM.csv
+# -> metrics_baseline_EW.json, metrics_baseline_MOM.json
+dir figures
+# -> baseline_EW_equity.png, baseline_MOM_equity.png

@@ -1,0 +1,10 @@
+{
+  "version": "v0.1-weekly-tilt",
+  "algo": "PPO",
+  "state": ["ret_20","ret_120","vol_20","dd_1y","w_prev","turnover_prev","cash"],
+  "action_space": "top_k_tilts",
+  "reward": "weekly_ret - lam*cost - gamma*max(0,-drawdown)",
+  "lam": 1.0,
+  "gamma_drawdown": 0.5,
+  "constraints": {"weight_cap": 0.08, "turnover_cap": 0.10}
+}

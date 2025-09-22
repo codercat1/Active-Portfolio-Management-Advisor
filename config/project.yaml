@@ -1,0 +1,24 @@
+seed: 42
+# universe_file: "config/universe_2020eoy.txt"
+universe_file: "config/universe_2020eoy.txt"
+frequency: "W-FRI"                # weekly bars / weekly step
+rebalance_frequency: "M"          # monthly rebalance in backtests
+cost_bps: 20
+weight_cap: 0.10
+turnover_cap: 0.10
+top_k_over: 5
+top_k_under: 5
+# features: ["ret_4","ret_26","vol_4","dd_1y"]
+features: ["ret_4","ret_26","ret_52","vol_4","vol_13","dd_1y"]
+
+
+train_start: "2012-01-01"
+train_end:   "2018-12-31"
+val_start:   "2019-01-01"
+val_end:     "2020-12-31"
+test_start:  "2021-01-01"
+test_end:    "2024-12-31"
+
+raw_prices_path: "data_raw/ohlcv.parquet"
+proc_prices_path: "data_proc/prices.parquet"
+features_path: "features/features.parquet"

@@ -1,0 +1,3542 @@
+
+# filepath: config\project.yaml
+seed: 42
+# universe_file: "config/universe_2020eoy.txt"
+universe_file: "config/universe_2020eoy.txt"
+frequency: "W-FRI"                # weekly bars / weekly step
+rebalance_frequency: "M"          # monthly rebalance in backtests
+cost_bps: 20
+weight_cap: 0.10
+turnover_cap: 0.10
+top_k_over: 5
+top_k_under: 5
+# features: ["ret_4","ret_26","vol_4","dd_1y"]
+features: ["ret_4","ret_26","ret_52","vol_4","vol_13","dd_1y"]
+
+
+train_start: "2012-01-01"
+train_end:   "2018-12-31"
+val_start:   "2019-01-01"
+val_end:     "2020-12-31"
+test_start:  "2021-01-01"
+test_end:    "2024-12-31"
+
+raw_prices_path: "data_raw/ohlcv.parquet"
+proc_prices_path: "data_proc/prices.parquet"
+features_path: "features/features.parquet"
+
+
+################################################################################
+
+
+# filepath: src\backtest\engine.py
+# src/backtest/engine.py
+from __future__ import annotations
+import numpy as np
+import pandas as pd
+from pathlib import Path
+from typing import Dict, Tuple, Optional
+
+WEEKS_PER_YEAR = 52.0
+
+
+# -----------------------------
+# I/O helpers
+# -----------------------------
+def load_weekly_prices(proc_prices_path: Path) -> pd.DataFrame:
+    long = pd.read_parquet(proc_prices_path)
+    wide = long["Adj Close"].unstack("ticker").sort_index()
+    wide = wide.dropna(how="all", axis=1)
+    return wide
+
+def load_features(features_path: Path) -> pd.DataFrame:
+    f = pd.read_parquet(features_path)
+    f = f.sort_index()
+    return f
+
+def weekly_returns(prices_wide: pd.DataFrame) -> pd.DataFrame:
+    return prices_wide.pct_change().fillna(0.0)
+
+def first_week_of_month(dates: pd.DatetimeIndex) -> pd.Index:
+    months = dates.to_period("M")
+    is_first = (months != months.shift(1))
+    return dates[is_first]
+
+
+# -----------------------------
+# Constraints / projections
+# -----------------------------
+def project_to_capped_simplex_series(
+    w: pd.Series, cap: float, eps: float = 1e-12
+) -> pd.Series:
+    """
+    Project nonnegative weights onto the capped simplex:
+        w_i >= 0, sum_i w_i = 1, and w_i <= cap for all i.
+    """
+    if cap is None or cap <= 0:
+        w = w.clip(lower=0.0)
+        s = float(w.sum())
+        return (w / s) if s > eps else w * 0.0
+
+    w = w.clip(lower=0.0)
+    s = float(w.sum())
+    w = (w / s) if s > eps else w * 0.0
+
+    # Iteratively redistribute excess from capped names to uncapped names.
+    for _ in range(5 * max(1, len(w))):
+        over = w > cap + 1e-15
+        if not bool(over.any()):
+            break
+        excess = float((w[over] - cap).sum())
+        w[over] = cap
+        under = ~over
+        denom = float(w[under].sum())
+        if denom <= eps:
+            # Degenerate: too many at cap, spread remainder evenly.
+            m = int((~over).sum())
+            if m > 0:
+                w[under] = (1.0 - cap * int(over.sum())) / float(m)
+            break
+        w[under] = w[under] + excess * (w[under] / denom)
+
+    # Normalize and final deficit redistribution (prevents tiny drift).
+    w = w / max(eps, float(w.sum()))
+    w = w.clip(upper=cap)
+    deficit = 1.0 - float(w.sum())
+    if abs(deficit) > 1e-10:
+        under = w < cap - 1e-15
+        if bool(under.any()):
+            w[under] = w[under] + deficit * (w[under] / max(eps, float(w[under].sum())))
+        else:
+            w = w / max(eps, float(w.sum()))
+    return w
+
+
+def enforce_turnover_cap(
+    prev_w: Optional[pd.Series], curr_w: pd.Series, tcap: float, eps: float = 1e-12
+) -> pd.Series:
+    """
+    Limit union turnover between prev_w and curr_w to tcap by linearly interpolating:
+        w* = prev + alpha * (curr - prev), where alpha = min(1, tcap / turnover(prev,curr))
+    """
+    if prev_w is None or tcap is None or tcap <= 0:
+        return curr_w
+
+    idx = prev_w.index.union(curr_w.index)
+    a = prev_w.reindex(idx).fillna(0.0)
+    b = curr_w.reindex(idx).fillna(0.0)
+    turn = 0.5 * (a - b).abs().sum()
+    if float(turn) <= tcap + eps:
+        return b
+
+    alpha = float(min(1.0, tcap / max(eps, float(turn))))
+    w = a + alpha * (b - a)
+    w = w.clip(lower=0.0)
+    s = float(w.sum())
+    return (w / s) if s > eps else w * 0.0
+
+
+# -----------------------------
+# Baseline weight constructors
+# -----------------------------
+def build_weights_equal_weight(
+    prices_wide: pd.DataFrame,
+    rebalance_dates: pd.Index,
+    weight_cap: float,
+    turnover_cap: Optional[float] = None,   # <- optional polish: apples-to-apples with RL
+) -> pd.DataFrame:
+    tickers = prices_wide.columns
+    weights = pd.DataFrame(index=prices_wide.index, columns=tickers, dtype=float)
+    prev = None  # type: Optional[pd.Series]
+
+    for dt in prices_wide.index:
+        if dt in rebalance_dates:
+            available = tickers[~prices_wide.loc[dt, tickers].isna()]
+            if len(available) == 0:
+                curr = prev if prev is not None else pd.Series(0.0, index=tickers)
+            else:
+                w = pd.Series(1.0 / len(available), index=available, dtype=float)
+                w = w.reindex(tickers, fill_value=0.0)
+
+                # Cap projection
+                w = project_to_capped_simplex_series(w, weight_cap)
+
+                # Optional turnover cap
+                if turnover_cap is not None and prev is not None:
+                    w = enforce_turnover_cap(prev, w, turnover_cap)
+                    w = project_to_capped_simplex_series(w, weight_cap)
+
+                curr = w
+        else:
+            curr = prev if prev is not None else pd.Series(0.0, index=tickers)
+
+        weights.loc[dt] = curr
+        prev = curr
+
+    return weights
+
+
+def build_weights_momentum_top_decile(
+    prices_wide: pd.DataFrame,
+    features_long: pd.DataFrame,
+    rebalance_dates: pd.Index,
+    weight_cap: float,
+    feature_name: str = "ret_26",
+    top_frac: float = 0.10,
+    turnover_cap: Optional[float] = None,   # <- optional polish: apples-to-apples with RL
+) -> pd.DataFrame:
+    tickers = prices_wide.columns
+    weights = pd.DataFrame(index=prices_wide.index, columns=tickers, dtype=float)
+    prev = None  # type: Optional[pd.Series]
+
+    f_wide = features_long[feature_name].unstack("ticker").reindex(prices_wide.index).dropna(how="all", axis=1)
+
+    for dt in prices_wide.index:
+        if dt in rebalance_dates:
+            scores = f_wide.loc[dt].dropna()
+            if len(scores) == 0:
+                curr = prev if prev is not None else pd.Series(0.0, index=tickers)
+            else:
+                n_select = max(1, int(np.floor(len(scores) * top_frac)))
+                top = scores.sort_values(ascending=False).head(n_select).index
+                w = pd.Series(0.0, index=tickers, dtype=float)
+                w.loc[top] = 1.0 / len(top)
+
+                # Cap projection
+                w = project_to_capped_simplex_series(w, weight_cap)
+
+                # Optional turnover cap
+                if turnover_cap is not None and prev is not None:
+                    w = enforce_turnover_cap(prev, w, turnover_cap)
+                    w = project_to_capped_simplex_series(w, weight_cap)
+
+                curr = w
+        else:
+            curr = prev if prev is not None else pd.Series(0.0, index=tickers)
+
+        weights.loc[dt] = curr
+        prev = curr
+
+    return weights
+
+
+# -----------------------------
+# Portfolio simulation & metrics
+# -----------------------------
+def portfolio_returns(
+    rets: pd.DataFrame,
+    weights_tgt: pd.DataFrame,
+    rebalance_dates: pd.Index,
+    cost_bps: float
+) -> Tuple[pd.Series, pd.Series, pd.Series]:
+    """
+    Simulate portfolio with drift between rebalances.
+    Returns: (net_weekly_return, cost_series, turnover_series)
+    """
+    rets, weights_tgt = rets.align(weights_tgt, join="left", axis=0)
+    weights_tgt = weights_tgt.ffill().fillna(0.0)
+
+    tickers = rets.columns
+    current = pd.Series(0.0, index=tickers)
+    port_ret = []
+    cost = []
+    turnover = []
+
+    for dt in rets.index:
+        r = rets.loc[dt].fillna(0.0)
+
+        # Return of current holdings pre-rebalance
+        pr = float((current * r).sum())
+        port_ret.append(pr)
+
+        # Drift holdings
+        if current.sum() != 0:
+            current = current * (1.0 + r)
+            s = float(current.sum())
+            if s != 0:
+                current = current / s
+
+        if dt in rebalance_dates:
+            tgt = weights_tgt.loc[dt].fillna(0.0)
+
+            pre = current.copy()
+            if float(pre.sum()) != 0:
+                pre = pre / float(pre.sum())
+
+            tv = 0.0 if float(pre.sum()) == 0 else 0.5 * (pre - tgt).abs().sum()
+            c = float(tv) * (cost_bps / 1e4)
+
+            cost.append(c)
+            turnover.append(float(tv))
+
+            current = tgt.copy()
+        else:
+            cost.append(0.0)
+            turnover.append(0.0)
+
+    port_ret = pd.Series(port_ret, index=rets.index)
+    cost = pd.Series(cost, index=rets.index)
+    turnover = pd.Series(turnover, index=rets.index)
+
+    port_ret_net = port_ret - cost
+    return port_ret_net, cost, turnover
+
+
+def equity_curve(returns: pd.Series) -> pd.Series:
+    return (1.0 + returns).cumprod()
+
+def drawdown(equity: pd.Series) -> pd.Series:
+    peak = equity.cummax()
+    return equity / peak - 1.0
+
+def annualize_return(weekly_ret: pd.Series) -> float:
+    growth = (1.0 + weekly_ret).prod()
+    years = len(weekly_ret) / WEEKS_PER_YEAR
+    return float(growth ** (1.0 / years) - 1.0) if years > 0 else 0.0
+
+def sharpe_ratio(weekly_ret: pd.Series) -> float:
+    mu = weekly_ret.mean()
+    sd = weekly_ret.std(ddof=0)
+    if sd == 0:
+        return 0.0
+    return float((mu / sd) * np.sqrt(WEEKS_PER_YEAR))
+
+def sortino_ratio(weekly_ret: pd.Series) -> float:
+    downside = weekly_ret.copy()
+    downside[downside > 0] = 0.0
+    dd_std = downside.std(ddof=0)
+    if dd_std == 0:
+        return 0.0
+    mu = weekly_ret.mean()
+    return float((mu / dd_std) * np.sqrt(WEEKS_PER_YEAR))
+
+def max_drawdown(equity: pd.Series) -> float:
+    return float(drawdown(equity).min())
+
+def summarize_metrics(
+    weekly_ret_net: pd.Series,
+    cost_series: pd.Series,
+    turnover_series: pd.Series | None = None
+) -> Dict[str, float]:
+    eq = equity_curve(weekly_ret_net)
+    years = len(weekly_ret_net) / WEEKS_PER_YEAR
+    cost_annual = float(cost_series.sum()) / max(1e-9, years)
+
+    avg_monthly_turnover = 0.0
+    if turnover_series is not None and len(turnover_series) > 0:
+        rebal_mask = turnover_series > 1e-12
+        if rebal_mask.any():
+            avg_monthly_turnover = float(turnover_series[rebal_mask].mean())
+
+    return {
+        "ann_return": annualize_return(weekly_ret_net),
+        "sharpe": sharpe_ratio(weekly_ret_net),
+        "sortino": sortino_ratio(weekly_ret_net),
+        "max_dd": max_drawdown(eq),
+        "turnover": avg_monthly_turnover,
+        "cost_drag": cost_annual
+    }
+
+
+################################################################################
+
+
+# filepath: src\backtest\metrics.py
+# src/backtest/metrics.py
+from __future__ import annotations
+import json
+from pathlib import Path
+import pandas as pd
+from typing import Dict
+
+def write_equity_csv(path: Path, dates, equity: pd.Series, dd: pd.Series, cost: pd.Series):
+    df = pd.DataFrame({
+        "date": pd.to_datetime(dates),
+        "equity": equity.values,
+        "drawdown": dd.values,
+        "cost": cost.reindex(equity.index).fillna(0.0).values
+    })
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, index=False)
+
+def write_metrics_json(path: Path, equity_csv_path: Path, summary: Dict[str, float], weekly_ret_net: pd.Series):
+    # Build equity & drawdown so by_period has useful values.
+    eq = (1.0 + weekly_ret_net).cumprod()
+    dd = (eq / eq.cummax() - 1.0)
+    by_period = [
+        {
+            "date": str(d.date()),
+            "ret": float(r),
+            "dd": float(dd.loc[d]),
+            "turnover": float(0.0),  # thread real turnover here if pass it in
+        }
+        for d, r in weekly_ret_net.items()
+    ]
+    payload = {
+        "equity_curve_csv": str(equity_csv_path).replace("\\", "/"),
+        "summary": summary,
+        "by_period": by_period
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(payload, f, indent=2)
+
+
+
+################################################################################
+
+
+# filepath: src\backtest\plots.py
+# src/backtest/plots.py
+from __future__ import annotations
+from pathlib import Path
+import matplotlib.pyplot as plt
+import pandas as pd
+
+def plot_equity(equity: pd.Series, dd: pd.Series, out_path: Path, title: str):
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots()
+    equity.plot(ax=ax, label="Equity")
+    ax2 = ax.twinx()
+    dd.plot(ax=ax2, label="Drawdown", linestyle="--")
+    ax.set_title(title)
+    ax.set_ylabel("Equity")
+    ax2.set_ylabel("Drawdown")
+    ax.legend(loc="upper left")
+    ax2.legend(loc="lower right")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=140)
+    plt.close(fig)
+
+
+################################################################################
+
+
+# filepath: src\backtest\run_baselines.py
+# src/backtest/run_baselines.py
+from __future__ import annotations
+import argparse
+from pathlib import Path
+import pandas as pd
+
+from src.utils.config import load_cfg, project_root
+from src.backtest.engine import (
+    load_weekly_prices, load_features, weekly_returns,
+    first_week_of_month, build_weights_equal_weight,
+    build_weights_momentum_top_decile, portfolio_returns,
+    equity_curve, drawdown, summarize_metrics
+)
+from src.backtest.metrics import write_equity_csv, write_metrics_json
+from src.backtest.plots import plot_equity
+
+def save_weights_csv(path: Path, weights: pd.DataFrame):
+    long = weights.stack().rename("weight").reset_index()
+    long.to_csv(path, index=False)
+
+def run_one(name: str, prices_wide: pd.DataFrame, features_long: pd.DataFrame, cfg: dict, outdir: Path):
+    rets = weekly_returns(prices_wide)
+    rebalance_dates = first_week_of_month(prices_wide.index)
+
+    tcap = cfg.get("turnover_cap")  # may be None
+
+    if name == "EW":
+        weights = build_weights_equal_weight(
+            prices_wide, rebalance_dates, cfg["weight_cap"], turnover_cap=tcap
+        )
+    elif name == "MOM":
+        weights = build_weights_momentum_top_decile(
+            prices_wide, features_long, rebalance_dates, cfg["weight_cap"],
+            feature_name="ret_26", top_frac=0.10, turnover_cap=tcap
+        )
+    else:
+        raise ValueError(f"Unknown baseline {name}")
+
+    # now returns (net_ret, cost, turnover)
+    port_ret_net, cost, turnover = portfolio_returns(rets, weights, rebalance_dates, cfg["cost_bps"])
+    eq = equity_curve(port_ret_net)
+    dd = drawdown(eq)
+    summary = summarize_metrics(port_ret_net, cost, turnover)
+
+    # Save artifacts
+    w_path = outdir / f"weights_baseline_{name}.csv"
+    e_path = outdir / f"equity_baseline_{name}.csv"
+    m_path = outdir / f"metrics_baseline_{name}.json"
+    fig_path = Path("figures") / f"baseline_{name}_equity.png"
+
+    save_weights_csv(w_path, weights)
+    write_equity_csv(e_path, port_ret_net.index, eq, dd, cost)
+    write_metrics_json(m_path, e_path, summary, port_ret_net)
+    plot_equity(eq, dd, fig_path, f"Baseline {name} — Equity & Drawdown")
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cfg", required=True)
+    args = ap.parse_args()
+
+    cfg = load_cfg(args.cfg)
+    root = project_root()
+
+    prices_wide = load_weekly_prices(root / cfg["proc_prices_path"])
+    features_long = load_features(root / cfg["features_path"])
+
+    # Trim start so ret_26 exists (matches MOM feature)
+    FEATURE_FOR_TRIM = "ret_26"
+    f_wide = features_long[FEATURE_FOR_TRIM].unstack("ticker").reindex(prices_wide.index)
+    first_valid_dt = f_wide.dropna(how="all").index.min()
+    prices_wide = prices_wide[prices_wide.index >= first_valid_dt]
+
+    outdir = root / "artifacts"
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    for name in ["EW", "MOM"]:
+        run_one(name, prices_wide, features_long, cfg, outdir)
+
+    print("Baselines complete. See artifacts/ and figures/.")
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: src\data\clean.py
+import argparse
+from pathlib import Path
+import pandas as pd
+from src.utils.config import load_cfg, project_root
+
+def weekly_prices(df: pd.DataFrame, how="Adj Close"):
+    w = df.reset_index().pivot(index="date", columns="ticker", values=how)
+    w = w.sort_index().resample("W-FRI").last().ffill().dropna(how="all", axis=1)
+    return w
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cfg", required=True)
+    args = parser.parse_args()
+
+    cfg = load_cfg(args.cfg)
+    root = project_root()
+    raw = pd.read_parquet(root / cfg["raw_prices_path"])
+    prices_wide = weekly_prices(raw, how="Adj Close")
+
+    long = prices_wide.stack().to_frame("Adj Close")
+    long.index.names = ["date","ticker"]
+
+    out = root / cfg["proc_prices_path"]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    long.to_parquet(out)
+    print(f"Saved weekly adjusted close to {out} with shape {long.shape}")
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: src\data\peek.py
+# src/data/peek.py
+import argparse
+from pathlib import Path
+import pandas as pd
+from src.utils.config import load_cfg, project_root
+
+def load_raw(cfg):
+    p = project_root() / cfg["raw_prices_path"]
+    df = pd.read_parquet(p)                     # MultiIndex (date, ticker)
+    df = df.reset_index()                       # -> columns: ['date','ticker',...]
+    return df
+
+def load_weekly(cfg):
+    p = project_root() / cfg["proc_prices_path"]
+    df = pd.read_parquet(p)                     # MultiIndex (date, ticker)
+    df = df.reset_index()
+    return df
+
+def load_features(cfg):
+    p = project_root() / cfg["features_path"]
+    df = pd.read_parquet(p)                     # MultiIndex (date, ticker)
+    df = df.reset_index()
+    return df
+
+def filter_df(df, ticker=None, start=None, end=None, cols=None):
+    # normalize datetime
+    if "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"])
+
+    if ticker:
+        df = df[df["ticker"] == ticker]
+    if start:
+        df = df[df["date"] >= pd.to_datetime(start)]
+    if end:
+        df = df[df["date"] <= pd.to_datetime(end)]
+
+    if cols:
+        keep = ["date","ticker"] + cols
+        keep = [c for c in keep if c in df.columns]
+        if keep:
+            df = df[keep]
+    return df
+
+def info_block(name, df):
+    print(f"\n=== {name} ===")
+    print(f"rows={len(df):,}  cols={list(df.columns)}")
+
+    if df.empty:
+        print("(no rows after filters)")
+        return
+
+    if "date" in df.columns:
+        try:
+            print(f"date range: {df['date'].min().date()} → {df['date'].max().date()}")
+        except Exception:
+            pass
+    if "ticker" in df.columns:
+        try:
+            n = df["ticker"].nunique()
+            samp = df["ticker"].dropna().unique().tolist()[:5]
+            print(f"tickers: {n} (e.g., {samp})")
+        except Exception:
+            pass
+
+    print(df.head(10).to_string(index=False))
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cfg", required=True)
+    ap.add_argument("--stage", choices=["raw","weekly","features"], required=True)
+    ap.add_argument("--ticker", default=None)
+    ap.add_argument("--start", default=None)
+    ap.add_argument("--end", default=None)
+    ap.add_argument("--cols", default=None, help="comma list; defaults to cfg['features'] when stage=features")
+    args = ap.parse_args()
+
+    cfg = load_cfg(args.cfg)
+
+    loader = {"raw": load_raw, "weekly": load_weekly, "features": load_features}[args.stage]
+    df = loader(cfg)
+
+    # default columns for features stage if not provided
+    cols = None
+    if args.cols:
+        cols = [c.strip() for c in args.cols.split(",") if c.strip()]
+    elif args.stage == "features":
+        # show configured features by default if they exist in file
+        cols = [c for c in cfg.get("features", []) if c in df.columns]
+
+    df = filter_df(df, ticker=args.ticker, start=args.start, end=args.end, cols=cols)
+    info_block(args.stage, df)
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: src\data\pull.py
+import argparse
+from pathlib import Path
+import pandas as pd
+from src.utils.config import load_cfg, project_root
+
+import yfinance as yf
+
+
+def read_universe(path: Path):
+    with open(path, "r") as f:
+        return [ln.strip() for ln in f if ln.strip()]
+
+def save_parquet(df: pd.DataFrame, path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path)
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cfg", required=True)
+    args = parser.parse_args()
+
+    cfg = load_cfg(args.cfg)
+    root = project_root()
+    tickers = read_universe(root / cfg["universe_file"])
+
+    data = yf.download(
+        tickers=tickers,
+        start=cfg["train_start"],
+        end=cfg["test_end"],
+        auto_adjust=False,
+        group_by='ticker',
+        threads=True,
+        progress=False,
+    )
+
+    frames = []
+    for t in tickers:
+        try:
+            # Typical multi-ticker case: MultiIndex columns (ticker, field)
+            sub = data.xs(t, axis=1, level=0)
+        except (KeyError, ValueError):
+            # Single-ticker or odd Yahoo response.
+            if isinstance(data, pd.DataFrame) and set(["Open","High","Low","Close","Adj Close","Volume"]).issubset(set(data.columns)):
+                sub = data.copy()
+            else:
+                print(f"[warn] no data for {t}, skipping.")
+                continue
+
+        sub = sub.rename_axis(index="date").reset_index()
+        sub["ticker"] = t
+        frames.append(sub)
+
+    if not frames:
+        raise SystemExit("No data downloaded — check universe file and dates.")
+
+    long = pd.concat(frames, axis=0, ignore_index=True).set_index(["date","ticker"]).sort_index()
+    save_parquet(long, root / cfg["raw_prices_path"])
+    print(f"Saved raw to {root / cfg['raw_prices_path']} with shape {long.shape}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: src\features\build.py
+# src/features/build.py
+import argparse
+from pathlib import Path
+import pandas as pd
+import numpy as np
+from src.utils.config import load_cfg, project_root
+
+def compute_features(prices: pd.DataFrame) -> pd.DataFrame:
+    """
+    prices: long MultiIndex (date, ticker) with column 'Adj Close' (weekly W-FRI).
+    Returns: long MultiIndex (date, ticker) with columns drawn from cfg["features"].
+    """
+    # wide (dates x tickers)
+    s = prices["Adj Close"].unstack("ticker").sort_index()
+
+    # weekly simple returns
+    rets = s.pct_change()
+
+    # --- momentum features (existing)
+    f = {
+        "ret_4":  s.pct_change(4),    # ~1m momentum (weekly)
+        "ret_26": s.pct_change(26),   # ~6m momentum (weekly)
+        # NEW:
+        "ret_52": s.pct_change(52),   # ~12m momentum (weekly)
+    }
+
+    # --- volatility (existing 1m; add ~1 quarter / 13 weeks)
+    f["vol_4"]  = rets.rolling(window=4,  min_periods=4).std(ddof=0)
+    f["vol_13"] = rets.rolling(window=13, min_periods=13).std(ddof=0)  # NEW
+
+    # --- drawdown (unchanged; require full 52 weeks)
+    roll_max_52 = s.rolling(window=52, min_periods=52).max()
+    f["dd_1y"]  = s / roll_max_52 - 1.0
+
+    # combine into multiindex columns (feature, ticker)
+    feat = pd.concat(f, axis=1)
+
+    # stack tickers into index → long (date, ticker) with plain feature columns
+    try:
+        out = feat.stack(level=1, future_stack=True)
+    except TypeError:
+        out = feat.stack(level=1)
+    out.index.names = ["date", "ticker"]
+
+    # keep rows unless *all* features are NaN
+    out = out.sort_index().dropna(how="all")
+
+    return out
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cfg", required=True)
+    args = parser.parse_args()
+
+    cfg = load_cfg(args.cfg)
+    root = project_root()
+
+    prices = pd.read_parquet(root / cfg["proc_prices_path"])
+    all_feat = compute_features(prices)
+
+    # only keep requested features (order matters downstream)
+    want = [c for c in cfg["features"] if c in all_feat.columns]
+    feat = all_feat[want]
+
+    path = root / cfg["features_path"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    feat.to_parquet(path)
+    print(f"Saved features to {path} with shape {feat.shape} and columns {list(feat.columns)}")
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: src\rl\agents\base.py
+from __future__ import annotations
+from abc import ABC, abstractmethod
+import pandas as pd
+
+class Agent(ABC):
+    @abstractmethod
+    def fit(self, train_blocks, features_long: pd.DataFrame, cfg: dict, device): ...
+    @abstractmethod
+    def build_monthly_weights(self, blocks, features_long: pd.DataFrame, cfg: dict, device) -> pd.DataFrame: ...
+
+
+################################################################################
+
+
+# filepath: src\rl\agents\softmax_linear.py
+import torch, torch.optim as optim
+from src.rl.agents.base import Agent
+from src.rl.policy import SoftmaxLinearPolicy
+from src.rl.train import (  # using helpers
+    train_epoch, build_monthly_weights,
+)
+
+class SoftmaxLinearAgent(Agent):
+    def __init__(self, n_features:int, init_tau:float=2.0, lr:float=0.02, epochs:int=120,
+                 train_cutoff:str="2020-12-31", risk_lambda:float=0.05):
+        self.n_features=n_features; self.init_tau=init_tau
+        self.lr=lr; self.epochs=epochs; self.train_cutoff=train_cutoff
+        self.risk_lambda=risk_lambda
+        self.policy=None
+
+    def fit(self, train_blocks, features_long, cfg, device):
+        self.policy = SoftmaxLinearPolicy(self.n_features, init_tau=self.init_tau).to(device)
+        opt = optim.Adam(self.policy.parameters(), lr=self.lr)
+        for ep in range(1, self.epochs+1):
+            J, n = train_epoch(self.policy, opt, train_blocks, features_long, cfg, device,
+                               risk_lambda=self.risk_lambda)
+            if ep % 10 == 0 or ep == 1:
+                print(f"[SoftmaxLinear] epoch {ep:3d} objective={J:.6f} steps={n}")
+
+    def build_monthly_weights(self, blocks, features_long, cfg, device):
+        return build_monthly_weights(self.policy, blocks, features_long, cfg, device)
+
+
+################################################################################
+
+
+# filepath: src\rl\policy.py
+# src/rl/policy.py
+from __future__ import annotations
+import torch
+import torch.nn as nn
+
+class SoftmaxLinearPolicy(nn.Module):
+    """
+    w_t = softmax( X_t @ theta / tau ), masked to available tickers.
+    - X_t: [n_tickers, n_features]
+    - theta: [n_features]
+    - tau: temperature (>0) to control concentration
+    """
+    def __init__(self, n_features: int, init_tau: float = 1.0):
+        super().__init__()
+        self.theta = nn.Parameter(torch.zeros(n_features))
+        self.log_tau = nn.Parameter(torch.log(torch.tensor(init_tau)))
+
+    def forward(self, X: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        # X: [N,F], mask: [N] (1=valid, 0=invalid)
+        tau = torch.clamp(self.log_tau.exp(), min=1e-3, max=100.0)
+        logits = (X @ self.theta) / tau
+        # mask invalid tickers to large negative
+        logits = logits + (mask == 0).float() * (-1e9)
+        w = torch.softmax(logits, dim=0)  # [N]
+        return w
+
+class MLPPolicy(nn.Module):
+    """
+    Score each ticker with a small MLP, then softmax with temperature.
+    X: [N,F] -> scores [N] -> softmax with tau; mask handled upstream.
+    """
+    def __init__(self, n_features: int, hidden: list[int] | None = None, init_tau: float = 1.0):
+        super().__init__()
+        hidden = hidden or [32]
+        layers = []
+        d = n_features
+        for h in hidden:
+            layers += [nn.Linear(d, h), nn.Tanh()]
+            d = h
+        layers += [nn.Linear(d, 1)]  # 1 score per row
+        self.net = nn.Sequential(*layers)
+        self.log_tau = nn.Parameter(torch.log(torch.tensor(init_tau)))
+
+    def forward(self, X: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        tau = torch.clamp(self.log_tau.exp(), min=1e-3, max=100.0)
+        logits = self.net(X).squeeze(-1) / tau           # [N]
+        logits = logits + (mask == 0).float() * (-1e9)   # mask invalid rows
+        return torch.softmax(logits, dim=0)
+
+
+################################################################################
+
+
+# filepath: src\rl\train.py
+# src/rl/train.py
+from __future__ import annotations
+import argparse, json, math, os, random
+from pathlib import Path
+from typing import Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.optim as optim
+
+from src.utils.config import load_cfg, project_root
+from src.backtest.engine import (
+    WEEKS_PER_YEAR,
+    load_weekly_prices,
+    load_features,
+    weekly_returns,
+    first_week_of_month,
+    portfolio_returns,
+    equity_curve,
+    drawdown,
+    summarize_metrics,
+)
+from src.rl.policy import SoftmaxLinearPolicy, MLPPolicy
+
+
+# ----------------------- Cap / turnover helpers -----------------------
+def project_to_capped_simplex(w: pd.Series, cap: float, eps: float = 1e-12) -> pd.Series:
+    """
+    Project nonnegative weights onto the capped simplex:
+      w_i >= 0, sum_i w_i = 1, and w_i <= cap for all i.
+    """
+    if cap is None or cap <= 0:
+        w = w.clip(lower=0.0)
+        s = float(w.sum())
+        return (w / s) if s > eps else w
+
+    w = w.clip(lower=0.0)
+    s = float(w.sum())
+    w = (w / s) if s > eps else w
+
+    # Iteratively redistribute excess from capped names to uncapped names
+    for _ in range(5 * max(1, len(w))):
+        over = w > cap + 1e-15
+        if not bool(over.any()):
+            break
+        excess = float((w[over] - cap).sum())
+        w[over] = cap
+        under = ~over
+        denom = float(w[under].sum())
+        if denom <= eps:
+            m = int((~over).sum())
+            if m > 0:
+                w[under] = (1.0 - cap * int(over.sum())) / float(m)
+            break
+        w[under] = w[under] + excess * (w[under] / denom)
+
+    w = w / max(eps, float(w.sum()))
+    w = w.clip(upper=cap)
+    deficit = 1.0 - float(w.sum())
+    if abs(deficit) > 1e-10:
+        under = w < cap - 1e-15
+        if bool(under.any()):
+            w[under] = w[under] + deficit * (w[under] / max(eps, float(w[under].sum())))
+        else:
+            w = w / max(eps, float(w.sum()))
+    return w
+
+
+def enforce_turnover_cap(prev_w: pd.Series | None, curr_w: pd.Series, tcap: float) -> pd.Series:
+    """
+    Limit union turnover between prev_w and curr_w to tcap by linear interpolation.
+    """
+    EPS = 1e-12
+    if prev_w is None or tcap is None or tcap <= 0:
+        return curr_w
+    idx = prev_w.index.union(curr_w.index)
+    a = prev_w.reindex(idx).fillna(0.0)
+    b = curr_w.reindex(idx).fillna(0.0)
+    turn = 0.5 * (a - b).abs().sum()
+    if float(turn) <= tcap + EPS:
+        return b
+    alpha = float(min(1.0, tcap / max(EPS, float(turn))))
+    w = a + alpha * (b - a)
+    w = w.clip(lower=0.0)
+    s = float(w.sum())
+    return (w / s) if s > EPS else w * 0.0
+
+
+
+# ----------------------- Monthly blocks / features -----------------------
+def month_blocks(rets_weekly: pd.DataFrame, rebalance_dates: pd.Index):
+    blocks = []
+    dates = list(rebalance_dates)
+    for i in range(len(dates) - 1):
+        start = dates[i]
+        end = dates[i + 1]
+        r_block = rets_weekly.loc[(rets_weekly.index > start) & (rets_weekly.index <= end)]
+        ret_vec = (1.0 + r_block).prod() - 1.0 if len(r_block) else pd.Series(0.0, index=rets_weekly.columns)
+        blocks.append((start, end, ret_vec))
+    return blocks
+
+
+def features_on_date(features_long: pd.DataFrame, dt) -> pd.DataFrame:
+    if dt in features_long.index.get_level_values(0):
+        f = features_long.loc[dt]
+        return f.sort_index()
+    return pd.DataFrame(columns=features_long.columns)
+
+
+# ----------------------- Training epoch -----------------------
+def train_epoch(policy, optimizer, blocks, features_long, cfg, device, risk_lambda: float = 0.0) -> Tuple[float, int]:
+    policy.train()
+    cost_bps = cfg["cost_bps"]
+    cap = cfg.get("weight_cap", 0.0)
+    feat_names = cfg["features"]
+
+    total_obj = torch.zeros((), device=device)
+    steps = 0
+
+    w_prev = None
+    prev_ticks = None
+
+    # Use the first feature whose name starts with "vol" (e.g., vol_4, vol_13)
+    vol_cols = [n for n in feat_names if n.lower().startswith("vol")]
+    j_vol = feat_names.index(vol_cols[0]) if vol_cols else None
+
+    for i in range(len(blocks) - 1):
+        start_i, end_i, _ = blocks[i]
+        _, _, ret_next_series = blocks[i + 1]
+
+        f_df = features_on_date(features_long, start_i)
+        if f_df.empty:
+            continue
+        f_df = f_df[feat_names]
+
+        ret_next = ret_next_series.reindex(f_df.index).astype(float)
+        mask = (~ret_next.isna()) & (~f_df.isna().any(axis=1))
+        if mask.sum() < 2:
+            continue
+
+        valid_idx = mask[mask].index
+        X_np = f_df.loc[valid_idx].values.astype(np.float32)
+        X_np = (X_np - X_np.mean(0, keepdims=True)) / (X_np.std(0, keepdims=True) + 1e-6)
+        r_np = ret_next.loc[valid_idx].values.astype(np.float32)
+
+        X = torch.tensor(X_np, device=device)
+        w = policy(X, torch.ones(X.shape[0], device=device))
+
+        if cap and cap > 0:
+            w = torch.clamp(w, max=cap)
+            w = w / (w.sum() + 1e-8)
+
+        # union-turnover vs previous month's weights
+        if w_prev is None:
+            turn = torch.tensor(0.0, device=device)
+        else:
+            valid_list = list(valid_idx)
+            prev_list = list(prev_ticks or [])
+            prev_map = {t: i for i, t in enumerate(prev_list)}
+            curr_map = {t: i for i, t in enumerate(valid_list)}
+            common = [t for t in valid_list if t in prev_map]
+            if common:
+                idx_c = torch.tensor([curr_map[t] for t in common], device=device)
+                idx_p = torch.tensor([prev_map[t] for t in common], device=device)
+                part_common = (w[idx_c] - w_prev[idx_p].to(device)).abs().sum()
+            else:
+                part_common = torch.tensor(0.0, device=device)
+            new_only = [t for t in valid_list if t not in prev_map]
+            part_new = (
+                w[torch.tensor([curr_map[t] for t in new_only], device=device)].abs().sum()
+                if new_only else torch.tensor(0.0, device=device)
+            )
+            dropped_only = [t for t in prev_list if t not in curr_map]
+            part_drop = (
+                w_prev[torch.tensor([prev_map[t] for t in dropped_only])].abs().sum().to(device)
+                if dropped_only else torch.tensor(0.0, device=device)
+            )
+            turn = 0.5 * (part_common + part_new + part_drop)
+
+        cost = turn * (cost_bps / 1e4)
+        r_next_t = torch.tensor(r_np, device=device)
+        reward = (w * r_next_t).sum() - cost
+
+        if (risk_lambda > 0.0) and (j_vol is not None) and (j_vol < X.shape[1]):
+            vol_factor = X[:, j_vol]
+            reward = reward - risk_lambda * (w * vol_factor).sum()
+
+        total_obj = total_obj - reward
+        steps += 1
+        w_prev = w.detach()
+        prev_ticks = list(valid_idx)
+
+    if steps > 0:
+        optimizer.zero_grad()
+        total_obj.backward()
+        optimizer.step()
+
+    return float(-total_obj.detach().cpu().item()), steps
+
+
+# ----------------------- Build monthly/weekly weights -----------------------
+def build_monthly_weights(policy, blocks, features_long, cfg, device) -> pd.DataFrame:
+    import torch
+    feat_names = cfg["features"]
+    cap = float(cfg.get("weight_cap", 0.0) or 0.0)
+    tcap = float(cfg.get("turnover_cap", 0.0) or 0.0)
+
+    dates, rows = [], []
+    prev_w: pd.Series | None = None
+
+    for i in range(len(blocks) - 1):
+        start_i, end_i, _ = blocks[i]
+        _, _, ret_next_series = blocks[i + 1]
+
+        # Feature snapshot for this rebalance date
+        f_df = features_on_date(features_long, start_i)
+        if f_df.empty:
+            if prev_w is not None:
+                dates.append(start_i); rows.append(prev_w)
+            continue
+        f_df = f_df[feat_names]
+
+        # Mask names with valid next-month return & complete features
+        ret_next = ret_next_series.reindex(f_df.index).astype(float)
+        mask = (~ret_next.isna()) & (~f_df.isna().any(axis=1))
+        if mask.sum() < 2:
+            if prev_w is not None:
+                dates.append(start_i); rows.append(prev_w)
+            continue
+
+        # Standardize features and score with the policy
+        X_np = f_df.loc[mask].values.astype(np.float32)
+        X_np = (X_np - X_np.mean(0, keepdims=True)) / (X_np.std(0, keepdims=True) + 1e-6)
+        X = torch.tensor(X_np, device=device)
+
+        w = policy(X, torch.ones(X.shape[0], device=device))
+        w = w.detach().cpu().numpy().ravel()
+        w_series = pd.Series(w, index=f_df.index[mask], dtype=float)
+
+        # Project proposal (current valid set) to capped simplex
+        w_series = project_to_capped_simplex(w_series, cap)
+
+        # Build union with previous names (so turnover is computed correctly)
+        all_names = (prev_w.index.union(w_series.index)) if prev_w is not None else w_series.index
+        w_full = pd.Series(0.0, index=all_names, dtype=float)
+        w_full.loc[w_series.index] = w_series.values
+
+        # Carry weights for dropped names before turnover enforcement
+        if prev_w is not None:
+            dropped = prev_w.index.difference(w_series.index)
+            if len(dropped):
+                w_full.loc[dropped] = prev_w.loc[dropped].values
+
+        # Enforce turnover vs previous union portfolio, then re-project
+        if tcap > 0 and prev_w is not None:
+            w_full = enforce_turnover_cap(prev_w, w_full, tcap)
+        w_full = project_to_capped_simplex(w_full, cap)
+
+        # Stable shape for downstream: include all tickers seen at this date
+        out_idx = f_df.index.union(w_full.index)
+        w_full = w_full.reindex(out_idx).fillna(0.0)
+
+        dates.append(start_i)
+        rows.append(w_full)
+        prev_w = w_full
+
+    return pd.DataFrame(rows, index=dates).sort_index()
+
+
+def monthly_to_weekly(weights_monthly: pd.DataFrame, weekly_index: pd.DatetimeIndex) -> pd.DataFrame:
+    w = weights_monthly.copy()
+    w = w.reindex(weekly_index)
+    w = w.ffill().fillna(0.0)
+    return w
+
+
+def summarize_window(eq_series: pd.Series, cost_series: pd.Series, start: str, end: str):
+    seg = eq_series.loc[(eq_series.index >= start) & (eq_series.index <= end)]
+    if seg.empty:
+        return {"ann_return": 0.0, "sharpe": 0.0, "max_dd": 0.0, "cost_drag": 0.0}
+    r = seg.pct_change().fillna(0.0)
+    years = len(r) / WEEKS_PER_YEAR
+    ann = ((1 + r).prod()) ** (1 / years) - 1 if years > 0 else 0.0
+    sd = float(r.std(ddof=0))
+    sh = (float(r.mean()) / sd) * math.sqrt(WEEKS_PER_YEAR) if sd > 0 else 0.0
+    dd = float((seg / seg.cummax() - 1).min())
+    cost_ann = float(cost_series.loc[seg.index].sum()) / max(1e-9, years)
+    return {"ann_return": ann, "sharpe": sh, "max_dd": dd, "cost_drag": cost_ann}
+
+
+# ----------------------- Curve logging -----------------------
+def append_curve_row(csv_path: Path, row: dict):
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    df = pd.DataFrame([row])
+    if csv_path.exists():
+        df.to_csv(csv_path, mode="a", index=False, header=False)
+    else:
+        df.to_csv(csv_path, index=False)
+
+
+# ----------------------- Main -----------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cfg", required=True)
+    ap.add_argument("--epochs", type=int, default=80)
+    ap.add_argument("--lr", type=float, default=0.05)
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--policy", choices=["linear", "mlp"], default="linear")
+    ap.add_argument("--hidden", type=int, nargs="*", default=[])
+    ap.add_argument("--train_cutoff", default="2020-12-31")
+    ap.add_argument("--init_tau", type=float, default=2.0)
+    ap.add_argument("--risk_lambda", type=float, default=0.0)
+
+    # generalization curve
+    ap.add_argument("--log_curve", type=int, default=1, help="Log train/val metrics over epochs")
+    ap.add_argument("--eval_every", type=int, default=5, help="Evaluation interval (epochs)")
+    ap.add_argument("--curve_tag", default=None, help="CSV/figure tag; defaults to policy/tau/lam")
+
+    args = ap.parse_args()
+
+    cfg = load_cfg(args.cfg)
+    root = project_root()
+
+    # seeds
+    seed = int(cfg.get("seed", 42))
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+
+    # data
+    prices_wide = load_weekly_prices(root / cfg["proc_prices_path"])
+    features_long = load_features(root / cfg["features_path"])
+    rets_weekly = weekly_returns(prices_wide)
+    rebalance_dates = first_week_of_month(prices_wide.index)
+    blocks = month_blocks(rets_weekly, rebalance_dates)
+
+    # split (train_start ≤ block ≤ cutoff)
+    cutoff = pd.Timestamp(args.train_cutoff)
+    train_start_ts = pd.to_datetime(cfg["train_start"])
+    train_blocks = [b for b in blocks if (b[0] >= train_start_ts and b[1] <= cutoff)]
+    print(f"[train] months used: {len(train_blocks)}  window: {train_start_ts.date()} → {cutoff.date()}")
+
+    # policy
+    n_features = len(cfg["features"])
+    device = torch.device(args.device)
+    if args.policy == "mlp":
+        policy = MLPPolicy(n_features=n_features, hidden=args.hidden or [32], init_tau=args.init_tau).to(device)
+    else:
+        policy = SoftmaxLinearPolicy(n_features=n_features, init_tau=args.init_tau).to(device)
+    opt = optim.Adam(policy.parameters(), lr=args.lr)
+
+    # curve file
+    tag = args.curve_tag or f"{args.policy}_tau{str(args.init_tau).replace('.','p')}_lam{str(args.risk_lambda).replace('.','p')}"
+    curve_csv = root / "artifacts" / "curves" / f"{tag}.csv"
+    if curve_csv.exists():
+        curve_csv.unlink()
+
+    # training loop
+    for ep in range(1, args.epochs + 1):
+        J, n = train_epoch(policy, opt, train_blocks, features_long, cfg, device, risk_lambda=args.risk_lambda)
+        print(f"Epoch {ep:3d}: objective={J:.6f} steps={n}")
+
+        # evaluate & log curve
+        if args.log_curve and (ep % args.eval_every == 0 or ep == 1 or ep == args.epochs):
+            weights_m = build_monthly_weights(policy, blocks, features_long, cfg, device)
+            weights_w = monthly_to_weekly(weights_m, prices_wide.index)
+            port_ret_net, cost, _ = portfolio_returns(rets_weekly, weights_w, rebalance_dates, cfg["cost_bps"])
+            eq = equity_curve(port_ret_net)
+
+            tr0, tr1 = cfg["train_start"], cfg["train_end"]
+            va0, va1 = cfg["val_start"], cfg["val_end"]
+            S_tr = summarize_window(eq, cost, tr0, tr1)
+            S_va = summarize_window(eq, cost, va0, va1)
+
+            row = {
+                "epoch": ep,
+                "train_sharpe": S_tr["sharpe"],
+                "val_sharpe": S_va["sharpe"],
+                "train_ann": S_tr["ann_return"],
+                "val_ann": S_va["ann_return"],
+                "train_maxdd": S_tr["max_dd"],
+                "val_maxdd": S_va["max_dd"],
+                "train_obj": J,
+            }
+            append_curve_row(curve_csv, row)
+
+    # final rollout on FULL blocks
+    weights_m = build_monthly_weights(policy, blocks, features_long, cfg, device)
+    weights_w = monthly_to_weekly(weights_m, prices_wide.index)
+
+    port_ret_net, cost, turnover = portfolio_returns(rets_weekly, weights_w, rebalance_dates, cfg["cost_bps"])
+    eq = equity_curve(port_ret_net)
+    dd = drawdown(eq)
+    summary = summarize_metrics(port_ret_net, cost, turnover)
+
+    # save artifacts (plus split metrics)
+    tr0, tr1 = cfg["train_start"], cfg["train_end"]
+    va0, va1 = cfg["val_start"], cfg["val_end"]
+    te0, te1 = cfg["test_start"], cfg["test_end"]
+    split_summary = {
+        "train": summarize_window(eq, cost, tr0, tr1),
+        "val": summarize_window(eq, cost, va0, va1),
+        "test": summarize_window(eq, cost, te0, te1),
+    }
+
+    outdir = root / "artifacts"
+    outdir.mkdir(parents=True, exist_ok=True)
+    (weights_w.stack().rename("weight").reset_index()
+        .to_csv(outdir / "weights_rl_policy.csv", index=False))
+    eq_path = outdir / "equity_rl_policy.csv"
+    pd.DataFrame({
+        "date": eq.index,
+        "equity": eq.values,
+        "cost": cost.reindex(eq.index).fillna(0.0).values,
+    }).to_csv(eq_path, index=False)
+
+    with open(outdir / "metrics_rl_policy.json", "w") as f:
+        json.dump({
+            "equity_curve_csv": str(eq_path).replace("\\", "/"),
+            "summary": summary,
+            "splits": split_summary
+        }, f, indent=2)
+
+    from src.backtest.plots import plot_equity
+    fig_path = Path("figures") / "rl_equity.png"
+    plot_equity(eq, dd, fig_path, "RL Policy — Equity & Drawdown")
+
+    # --- save checkpoint for inference-only rollouts (tools/infer_latest.py) ---
+    ckpt = outdir / ("policy_mlp.pt" if args.policy == "mlp" else "policy_linear.pt")
+    torch.save(policy.state_dict(), ckpt)
+    print("Saved model checkpoint:", ckpt)
+
+    print("RL training complete. See artifacts/ and figures/.")
+
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: src\ui\app.py
+# src/ui/app.py
+# Full Streamlit app with DEV + RETAIL modes and optional Ollama explanations
+# - DEV (APP_MODE=dev): shows Live Update controls, window picker, RL(latest)
+# - RETAIL: clean UI. Ollama explanation button appears if reasons exist and Ollama is reachable.
+#
+# Launch examples:
+#   RETAIL:
+#     $env:APP_MODE="retail"
+#     $env:OLLAMA_HOST="http://localhost:11434"
+#     $env:OLLAMA_MODEL="qwen2.5:3b"
+#     streamlit run src/ui/app.py -- --cfg config/project.yaml
+#
+#   DEV:
+#     $env:APP_MODE="dev"; $env:SHOW_LATEST="1"
+#     $env:OLLAMA_HOST="http://localhost:11434"; $env:OLLAMA_MODEL="qwen2.5:3b"
+#     streamlit run src/ui/app.py -- --cfg config/project.yaml
+
+import os, re, json
+import sys
+import requests
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import math
+import subprocess
+from glob import glob
+from typing import Tuple
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from src.utils.config import load_cfg
+
+st.set_page_config(page_title="Advisor Bot", layout="wide")
+
+APP_MODE = os.getenv("APP_MODE", "retail").lower()  # 'retail' | 'dev'
+
+
+# ----------------------- Helpers & caches -----------------------
+def project_root() -> Path:
+    return PROJECT_ROOT
+
+
+@st.cache_data(show_spinner=False)
+def load_csv_cached(p: Path):
+    return pd.read_csv(p, parse_dates=["date"]) if p.exists() else None
+
+
+@st.cache_data(show_spinner=False)
+def load_parquet_cached(path: Path, cols=None):
+    if not path.exists():
+        return None
+    df = pd.read_parquet(path)
+    if cols:
+        cols = [c for c in cols if c in df.columns]
+        df = df[cols]
+    return df
+
+
+@st.cache_data(show_spinner=False)
+def read_cfg_cached(cfg_path: str):
+    return load_cfg(cfg_path)
+
+
+def slice_to_window(eq_df: pd.DataFrame, mode: str = "test"):  # 'val'|'test'|'full'
+    start = end = None
+    if mode in {"val", "test"}:
+        try:
+            cfg = read_cfg_cached(str(project_root() / "config" / "project.yaml"))
+            if mode == "val":
+                start = pd.to_datetime(cfg.get("val_start")) if cfg.get("val_start") else None
+                end = pd.to_datetime(cfg.get("val_end")) if cfg.get("val_end") else None
+            else:
+                start = pd.to_datetime(cfg.get("test_start")) if cfg.get("test_start") else None
+                end = pd.to_datetime(cfg.get("test_end")) if cfg.get("test_end") else None
+        except Exception:
+            start = end = None
+    if start is not None:
+        eq_df = eq_df.loc[eq_df["date"] >= start]
+    if end is not None:
+        eq_df = eq_df.loc[eq_df["date"] <= end]
+    return eq_df, start, end
+
+
+def quick_metrics(eq_df: pd.DataFrame) -> Tuple[float, float, float, float]:
+    if eq_df is None or eq_df.empty:
+        return 0.0, 0.0, 0.0, 0.0
+    r = eq_df["equity"].pct_change().fillna(0.0)
+    W = 52
+    years = len(r) / W if len(r) else 0
+    ann = ((1 + r).prod()) ** (1 / years) - 1 if years > 0 else 0.0
+    sd = float(r.std(ddof=0))
+    sh = (float(r.mean()) / sd) * math.sqrt(W) if sd > 0 else 0.0
+    eq = eq_df["equity"].astype(float)
+    dd = float((eq / eq.cummax() - 1).min()) if len(eq_df) else 0.0
+    cost_sum = float(eq_df.get("cost", 0.0).sum())
+    cost_annual = (cost_sum / years) if years > 0 else 0.0
+    return ann, sh, dd, cost_annual
+
+
+# ----------------------- Shell runner for Live Update -----------------------
+def run_steps(steps, title="Running") -> bool:
+    with st.status(title, expanded=True) as status:
+        for label, cmd in steps:
+            st.write(f"**$ {' '.join(cmd)}**")
+            try:
+                res = subprocess.run(cmd, cwd=project_root(), capture_output=True, text=True)
+            except Exception as e:
+                status.update(state="error")
+                st.error(f"Failed: {label} — {e}")
+                return False
+            if res.stdout:
+                st.code(res.stdout)
+            if res.stderr:
+                st.code(res.stderr)
+            if res.returncode != 0:
+                status.update(state="error")
+                st.error(f"Step failed: {label}")
+                return False
+        status.update(state="complete")
+    return True
+
+
+# ----------------------- Ollama explanation -----------------------
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+# OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:1b")
+
+
+def have_ollama() -> bool:
+    try:
+        import requests  # noqa: F401
+    except Exception:
+        return False
+    # We’ll catch connectivity errors at call time
+    return bool(OLLAMA_MODEL)
+
+
+# ----------------------- Guardrails & fallback -----------------------
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
+
+def _clean_explanation(text: str) -> str:
+    """Strip code/markdown/hashtags/disclaimers; collapse to clean prose."""
+    if not text:
+        return ""
+    text = re.sub(r"```.*?```", "", text, flags=re.S)     # fenced code
+    text = re.sub(r"`[^`]+`", "", text)                   # inline code
+    text = re.sub(r"^\s*#{1,6}.*$", "", text, flags=re.M) # headers
+    text = re.sub(r"^\s*[-*]\s+", "", text, flags=re.M)   # bullets
+    text = re.sub(r"^\s*\|.*\|\s*$", "", text, flags=re.M)# tables
+    text = re.sub(r"(?:^|\s)#[\w-]+", " ", text)          # hashtags
+    text = re.sub(r"(?i)\bthis\s+is\s+not\s+financial\s+advice\b\.?", "", text)
+    text = re.sub(r"(?i)\bconsult\s+(with\s+)?a\s+financial\s+advisor\b\.?", "", text)
+    text = re.sub(r"(?i)\bas an ai (language )?model\b.*?$", "", text)
+    text = re.sub(r"(pandas|DataFrame|plt\.|import\s+\w+|csv|def\s+\w+\()", "", text, flags=re.I)
+    text = re.sub(r"[ \t]+\n", " ", text)
+    text = re.sub(r"\n+", " ", text)
+    text = re.sub(r"\s{2,}", " ", text)
+    return text.strip()
+
+
+def _to_single_paragraph(text: str, max_sentences: int = 5, min_words: int = 18) -> str:
+    """Clamp to N sentences; ensure we return something substantive."""
+    text = text.strip()
+    if not text:
+        return ""
+    sentences = [s.strip() for s in _SENT_SPLIT.split(text) if s.strip()]
+    if not sentences:
+        return ""
+    out = " ".join(sentences[:max_sentences])
+    if len(out.split()) < min_words and len(sentences) > max_sentences:
+        out = " ".join(sentences[:max_sentences + 1])
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
+def _is_offtopic(txt: str) -> bool:
+    """Reject drift: ROI, code, tables, headers, etc."""
+    t = (txt or "").lower()
+    bad_phrases = [
+        "i can help you", "here's a summary", "heres a summary",
+        "based on the information provided", "without more context",
+        "which specific stocks", "top performers:", "i can't provide financial advice",
+        "roi", "return on investment", "cagr", "sharpe", "price target",
+        "dividend yield",
+        "```", "import ", "plt.", "dataframe", "csv", " def "
+    ]
+    if any(p in t for p in bad_phrases):
+        return True
+    if "?" in t:  # never ask questions
+        return True
+    if re.search(r"^\s*\|.*\|\s*$", txt, flags=re.M):  # markdown table row
+        return True
+    if re.search(r"^\s*#{1,6}\s+\w+", txt, flags=re.M):  # markdown header
+        return True
+    return False
+
+
+def _strip_generic_intros(text: str) -> str:
+    """Scrub generic intros that sometimes leak through."""
+    if not text:
+        return ""
+    text = text.strip()
+    text = re.sub(r"(?i)^(i can help you|here(?:'|’)s (?:a )?summary|based on the information provided)\W+", "", text)
+    text = re.sub(r"(?i)^as an ai.*?$", "", text)
+    return text.strip()
+
+
+def _fallback_from_reasons(df: pd.DataFrame, date_txt: str, tag: str) -> str:
+    """Deterministic paragraph if the LLM drifts (counts are per-ticker)."""
+    df = df.copy()
+
+    mom_cols = [c for c in ["ret_52_z", "ret_26_z", "ret_4_z",
+                            "12m mom z", "6m mom z", "1m mom z"] if c in df.columns]
+    vol_cols = [c for c in ["vol_13_z", "vol_4_z", "3m vol z", "1m vol z"] if c in df.columns]
+    dd_col  = "dd_1y_z" if "dd_1y_z" in df.columns else ("1y dd z" if "1y dd z" in df.columns else None)
+
+    strong_pos = (df[mom_cols] > 0.8).any(axis=1).sum() if mom_cols else 0
+    strong_neg = (df[mom_cols] < -0.8).any(axis=1).sum() if mom_cols else 0
+    low_vol    = (df[vol_cols] < -0.8).any(axis=1).sum() if vol_cols else 0
+    high_vol   = (df[vol_cols] > 0.8).any(axis=1).sum() if vol_cols else 0
+    dd_shallow = (df[dd_col] < -0.8).sum() if dd_col else 0
+
+    cap_hits = 0
+    if "cap_hit" in df.columns:
+        cap_hits = int((df["cap_hit"].astype(str).str.strip().str.lower().isin(["true", "(cap)"])).sum())
+
+    examples = ", ".join(df["ticker"].dropna().astype(str).head(4).tolist())
+
+    return (
+        f"As of {date_txt} (bundle {tag}), the top holdings tilt toward recent leaders with positive momentum "
+        f"(~{strong_pos} names with strong 12m/6m/1m z-scores) and away from laggards (~{strong_neg}). "
+        f"Volatility screens emphasize stability, with ~{low_vol} low-volatility names outweighing ~{high_vol} high-vol flags, "
+        f"and many names showing relatively shallow one-year drawdowns (~{dd_shallow}). "
+        f"The per-name weight cap limits concentration—about {cap_hits} positions are at the cap—so exposure is spread across multiple leaders. "
+        f"Examples include {examples}."
+    )
+
+
+def _dbg_build_bullets(view: pd.DataFrame) -> str:
+    """Exactly what we send to the model (useful for DEV debugging)."""
+    col_map = {
+        "ret_52_z": "12m mom z", "ret_26_z": "6m mom z", "ret_4_z": "1m mom z",
+        "vol_13_z": "3m vol z",  "vol_4_z": "1m vol z",  "dd_1y_z": "1y dd z",
+        "12m mom z": "12m mom z", "6m mom z": "6m mom z", "1m mom z": "1m mom z",
+        "3m vol z": "3m vol z",   "1m vol z": "1m vol z", "1y dd z": "1y dd z",
+    }
+    present = [c for c in col_map if c in view.columns]
+    lines = []
+    for _, r in view.iterrows():
+        w = float(r.get("weight (%)", r.get("weight_pct", 0.0)) or 0.0)
+        parts = [f"{r['ticker']}: {w:.2f}%"]
+        for raw, nice in col_map.items():
+            if raw in present and pd.notna(r.get(raw)):
+                parts.append(f"{nice}={float(r[raw]):+.1f}σ")
+        if str(r.get("cap_hit","")).strip() in {"(cap)", "True", "true"}:
+            parts.append("(cap)")
+        lines.append(" • " + ", ".join(parts))
+    return "\n".join(lines[:10]).strip()
+
+
+def explain_with_ollama(top_rows: pd.DataFrame, latest_date: pd.Timestamp, tag: str) -> str | None:
+    """
+    Call local Ollama and return ONE clean paragraph (exactly 5 sentences).
+    Strictly grounded in the reasons table. If the LLM drifts, returns a deterministic fallback.
+    """
+    if top_rows is None or top_rows.empty:
+        return None
+
+    OLLAMA_HOST  = os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+    OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:1b")
+    TEMP = float(os.getenv("OLLAMA_TEMP", "0.1"))  # lower = less imaginative
+
+    # ---------- Build compact, model-friendly bullets from the table ----------
+    # Accept both raw and friendly column names.
+    col_map = {
+        "ret_52_z": "12m mom z", "ret_26_z": "6m mom z", "ret_4_z": "1m mom z",
+        "vol_13_z": "3m vol z",  "vol_4_z": "1m vol z",  "dd_1y_z": "1y dd z",
+        "12m mom z":"12m mom z", "6m mom z":"6m mom z", "1m mom z":"1m mom z",
+        "3m vol z":"3m vol z",   "1m vol z":"1m vol z", "1y dd z":"1y dd z",
+    }
+    present = [c for c in col_map if c in top_rows.columns]
+
+    lines, input_tickers = [], []
+    for _, r in top_rows.iterrows():
+        ticker = str(r["ticker"])
+        input_tickers.append(ticker)
+        w = float(r.get("weight (%)", r.get("weight_pct", 0.0)) or 0.0)
+        parts = [f"{ticker}: weight={w:.2f}%"]
+        for raw, nice in col_map.items():
+            if raw in present and pd.notna(r.get(raw)):
+                parts.append(f"{nice}={float(r[raw]):+.1f}σ")
+        if str(r.get("cap_hit", "")).strip() in {"(cap)", "True", "true"}:
+            parts.append("cap=1")
+        lines.append("; ".join(parts))
+    bullets = "\n".join(lines[:10]).strip()
+
+    if not bullets:
+        return _fallback_from_reasons(top_rows, str(latest_date.date()), tag) + " [[FALLBACK]]"
+
+    # ---------- Structured prompt with hard constraints ----------
+    # We use XML-style tags to make post-validation reliable.
+    system_msg = (
+        "You are a portfolio explanation assistant.\n"
+        "ONLY use the provided list. Do NOT invent statistics or ask questions.\n"
+        "Prose must be exactly five sentences, one paragraph, no lists/markdown/code/emojis/hashtags/disclaimers."
+    )
+    user_msg = f"""<task>
+<date>{latest_date.date()}</date>
+<bundle>{tag}</bundle>
+<guidance>Explain why these top holdings were selected using ONLY: weights, momentum z-scores (12m/6m/1m), volatility z-scores (3m/1m), 1y drawdown z, and (cap) flags. Focus on leaders vs laggards, stability vs risk, and concentration limits from caps.</guidance>
+<list>
+{bullets}
+</list>
+<requirements>
+- Output exactly five sentences in one paragraph.
+- Mention the date and the bundle name explicitly.
+- Mention at least two tickers from the list.
+- No numbers that are not present or simple counts you infer from signs (e.g., "more low-vol than high-vol" is OK; ROI/std dev/Sharpe/CAGR are NOT OK).
+- No code, tables, bullets, or markdown.
+</requirements>
+</task>
+"""
+
+    payload = {
+        "model": OLLAMA_MODEL,
+        "system": system_msg,
+        "prompt": user_msg,
+        "stream": False,
+        "options": {
+            "temperature": TEMP,
+            "top_p": 0.9,
+            "repeat_penalty": 1.1,
+            "num_predict": 200,
+            # Stop sequences to kill generic/openings or code/tables
+            "stop": [
+                "```","```python","###","##","\n- ","\n* ","\n|",
+                "I can help you","Here's a summary","Based on the information provided",
+                "ROI","Return on investment","CAGR","Sharpe","price target",
+                "import ","plt.","DataFrame"
+            ],
+        },
+    }
+    # Allow smaller context to fit RAM
+    num_ctx = os.getenv("OLLAMA_NUM_CTX")
+    if num_ctx:
+        try:
+            payload["options"]["num_ctx"] = int(num_ctx)
+        except Exception:
+            pass
+
+    # ---------- Call Ollama ----------
+    try:
+        resp = requests.post(f"{OLLAMA_HOST}/api/generate", json=payload, timeout=60)
+    except Exception as e:
+        return f"(Ollama connection error: {e})"
+    if resp.status_code != 200:
+        return f"(Ollama error: HTTP {resp.status_code} {resp.text[:200]})"
+
+    raw = (resp.json() or {}).get("response", "") or ""
+    cleaned = _strip_generic_intros(_clean_explanation(raw))
+    paragraph = _to_single_paragraph(cleaned, max_sentences=5, min_words=18)
+
+    # ---------- Validation: must be grounded & formatted ----------
+    def _tickers_in_text(txt: str, names: list[str]) -> int:
+        if not txt: return 0
+        tset = set(n.upper().replace("-", "").replace(".", "") for n in names if isinstance(n, str))
+        found = 0
+        for token in re.findall(r"[A-Z][A-Z0-9\-\.]{1,6}", txt.upper()):
+            norm = token.replace("-", "").replace(".", "")
+            if norm in tset:
+                found += 1
+        return found
+
+    def _has_date_and_bundle(txt: str) -> bool:
+        return str(latest_date.date()) in txt and str(tag) in txt
+
+    # Fail any boilerplate/generic/table/code/question or missing constraints
+    if (
+        (not paragraph)
+        or _is_offtopic(paragraph)
+        or _tickers_in_text(paragraph, input_tickers) < 2
+        or not _has_date_and_bundle(paragraph)
+        or len(re.split(r'(?<=[.!?])\s+', paragraph.strip())) != 5
+    ):
+        return _fallback_from_reasons(top_rows, str(latest_date.date()), tag) + " [[FALLBACK]]"
+
+    return paragraph + " [[LLM]]"
+
+
+
+# ----------------------- Pages -----------------------
+def page_data_lineage():
+    root = project_root()
+    st.title("Financial Advisor Bot — Data Lineage")
+
+    st.sidebar.header("Filters")
+    stage = st.sidebar.selectbox("Stage", ["features", "weekly", "raw"])
+    ticker = st.sidebar.text_input("Ticker (e.g., AAPL)", "AAPL")
+    start_txt = st.sidebar.text_input("Start (YYYY-MM-DD)", "")
+    end_txt = st.sidebar.text_input("End (YYYY-MM-DD)", "")
+    start = pd.to_datetime(start_txt) if start_txt else None
+    end = pd.to_datetime(end_txt) if end_txt else None
+
+    if stage == "raw":
+        p = root / "data_raw" / "ohlcv.parquet"
+        df = load_parquet_cached(p)
+        if df is not None:
+            df = df.reset_index()
+            df["date"] = pd.to_datetime(df["date"])
+            if ticker:
+                df = df[df["ticker"] == ticker]
+            if start is not None:
+                df = df[df["date"] >= start]
+            if end is not None:
+                df = df[df["date"] <= end]
+            st.subheader("Raw (daily OHLCV)")
+            st.write(f"{len(df):,} rows")
+            st.dataframe(df.head(200))
+        else:
+            st.warning("raw file not found — run `python -m src.data.pull --cfg config/project.yaml`.")
+
+    if stage == "weekly":
+        p = root / "data_proc" / "prices.parquet"
+        df = load_parquet_cached(p)
+        if df is not None:
+            df = df.reset_index()
+            df["date"] = pd.to_datetime(df["date"])
+            if ticker:
+                df = df[df["ticker"] == ticker]
+            if start is not None:
+                df = df[df["date"] >= start]
+            if end is not None:
+                df = df[df["date"] <= end]
+            st.subheader("Weekly Adj Close (W-FRI)")
+            st.write(f"{len(df):,} rows")
+            st.dataframe(df.head(200))
+        else:
+            st.warning("weekly file not found — run `python -m src.data.clean --cfg config/project.yaml`.")
+
+    if stage == "features":
+        p = root / "features" / "features.parquet"
+        df = load_parquet_cached(p)
+        if df is not None:
+            df = df.reset_index()
+            df["date"] = pd.to_datetime(df["date"])
+            if ticker:
+                df = df[df["ticker"] == ticker]
+            if start is not None:
+                df = df[df["date"] >= start]
+            if end is not None:
+                df = df[df["date"] <= end]
+            st.subheader("Features (ret_4, ret_26, ret_52, vol_4, vol_13, dd_1y)")
+            st.write(f"{len(df):,} rows")
+            st.dataframe(df.head(200))
+        else:
+            st.warning("features file not found — run `python -m src.features.build --cfg config/project.yaml`.")
+
+
+def page_advisor():
+    root = project_root()
+    st.title("RL Portfolio Advisor (Frozen Bundles)")
+
+    # ---------- DEV-only: Live update controls ----------
+    if APP_MODE == "dev":
+        st.sidebar.divider()
+        st.sidebar.subheader("Live update")
+        policy = st.sidebar.selectbox("RL Policy (for full retrain)", ["linear", "mlp"], index=0)
+        epochs = st.sidebar.slider("Epochs (full retrain)", 20, 200, 80, 10)
+        init_tau = st.sidebar.number_input("Temperature τ", min_value=0.5, max_value=5.0, value=2.0, step=0.1)
+        risk_lambda = st.sidebar.number_input("Risk λ", min_value=0.0, max_value=0.5, value=0.05, step=0.01)
+        colA, colB = st.sidebar.columns(2)
+        btn_quick = colA.button("Quick refresh")
+        btn_full  = colB.button("Full retrain")
+
+        if btn_quick or btn_full:
+            steps = [
+                ("pull",   [sys.executable, "-m", "src.data.pull",      "--cfg", "config/project.yaml"]),
+                ("weekly", [sys.executable, "-m", "src.data.clean",     "--cfg", "config/project.yaml"]),
+                ("feat",   [sys.executable, "-m", "src.features.build", "--cfg", "config/project.yaml"]),
+                ("baselines",   [sys.executable, "-m", "src.backtest.run_baselines", "--cfg", "config/project.yaml"]),
+                ("compare fig", [sys.executable, "tools/plot_comparison.py"]),
+            ]
+
+            if btn_full:
+                # Always pass an explicit policy flag
+                train_cmd = [
+                    sys.executable, "-m", "src.rl.train",
+                    "--cfg", "config/project.yaml",
+                    "--epochs", str(epochs),
+                    "--lr", "0.02",
+                    "--train_cutoff", "2020-12-31",
+                    "--init_tau", str(init_tau),
+                    "--risk_lambda", str(risk_lambda),
+                ]
+                if policy == "mlp":
+                    train_cmd += ["--policy", "mlp", "--hidden", "32"]
+                else:
+                    train_cmd += ["--policy", "linear"]
+                steps.append(("rl-train", train_cmd))
+
+            # Export reasons for the latest RL weights (works for both quick & full)
+            steps.append(("reasons", [
+                sys.executable, "-m", "tools.export_reasons",
+                "--weights", "artifacts/weights_rl_policy.csv",
+                "--out",     "artifacts/reasons_rl_policy.csv",
+            ]))
+
+            ok = run_steps(steps, title="Updating… (may take a while)")
+            if ok:
+                st.success("Update complete.")
+                # Robust rerun (works across Streamlit versions)
+                try:
+                    st.rerun()
+                except Exception:
+                    st.experimental_rerun()
+
+    # ---------- Discover bundles & build choices ----------
+    art = root / "artifacts"
+    pinned = os.getenv("SHIP_DIR", "").strip()
+    ship_dirs = []
+    if pinned:
+        p = art / pinned
+        if p.exists() and (p / "equity_rl_policy.csv").exists():
+            ship_dirs = [p]
+        elif APP_MODE == "dev":
+            st.warning(f"SHIP_DIR={pinned} not found or missing equity file; auto-discovering.")
+    if not ship_dirs:
+        ship_dirs = sorted(
+            [Path(p) for p in glob(str(art / "ship_*")) if (Path(p) / "equity_rl_policy.csv").exists()],
+            key=lambda p: p.name, reverse=True
+        )
+
+    # Baselines
+    p_ew  = art / "equity_baseline_EW.csv"
+    p_mom = art / "equity_baseline_MOM.csv"
+
+    choices = {}
+    if p_ew.exists():  choices["Baseline — Equal Weight (EW)"] = ("baseline", p_ew)
+    if p_mom.exists(): choices["Baseline — Momentum (MOM)"]    = ("baseline", p_mom)
+
+    # Optional latest RL in DEV
+    SHOW_LATEST = (APP_MODE == "dev") and (os.getenv("SHOW_LATEST", "0") == "1")
+    p_rl_latest = art / "equity_rl_policy.csv"
+    if SHOW_LATEST and p_rl_latest.exists():
+        choices["RL (latest) [DEV]"] = ("baseline", p_rl_latest)
+
+    # Frozen bundles
+    for d in ship_dirs:
+        choices[f"Frozen — {d.name}"] = ("ship", d / "equity_rl_policy.csv")
+
+    if not choices:
+        st.error(
+            "No equity files found.\n\n"
+            "Create a frozen bundle with:\n"
+            "  python -m tools.grid_and_freeze --cfg config/project.yaml\n\n"
+            "Or pin one via env var:\n"
+            "  set SHIP_DIR=ship_YYYYMMDD_HHMM"
+        )
+        return
+
+    pick = st.selectbox("Strategy / Result", list(choices.keys()))
+
+    # Window picker (DEV) or default test window (RETAIL)
+    if APP_MODE == "dev":
+        mode_label = st.sidebar.radio("Metrics window", ["Validation (cfg)", "Test (cfg)", "Full"], index=1)
+        mode = {"Validation (cfg)":"val", "Test (cfg)":"test", "Full":"full"}[mode_label]
+    else:
+        mode = "test"
+
+    topk = st.sidebar.slider("Show top K names", 5, 25, 15, 1)
+
+    # ---------- Equity + metrics ----------
+    kind, target_path = choices[pick]
+    eq_df_full = load_csv_cached(target_path)
+    if eq_df_full is None:
+        st.error(f"Could not read {target_path}")
+        return
+
+    eq_df_win, start, end = slice_to_window(eq_df_full.copy(), mode=mode)
+    st.line_chart(eq_df_win.set_index("date")["equity"].rename(pick))
+    ann, sh, dd, cost = quick_metrics(eq_df_win)
+    st.markdown(f"**Ann:** {ann:.2%} **Sharpe:** {sh:.2f} **MaxDD:** {dd:.2%} **CostDrag:** {cost:.4f}")
+    rng = f"{start.date()} → {end.date()}" if (start is not None and end is not None) else "Full series"
+    st.caption(f"Window: {rng}" + (f" · Source: {target_path}" if APP_MODE == "dev" else ""))
+
+    # Helper to resolve ship paths from label text
+    def ship_paths_from_label(lbl: str):
+        if "Frozen" in lbl:
+            tag = lbl.split("Frozen", 1)[1].strip(" —")
+        else:
+            parts = [p.strip() for p in lbl.split("—")]
+            tag = parts[-1] if parts else lbl.strip()
+        d = art / tag
+        return d, d / "weights_rl_policy.csv", d / "reasons_rl_policy.csv"
+
+    col1, col2 = st.columns([1, 1])
+
+    if kind == "ship":
+        ship_dir, w_path, r_path = ship_paths_from_label(pick)
+        st.markdown(f"**Version:** Frozen — `{ship_dir.name}`")
+
+        if not w_path.exists():
+            col1.info("Weights not found in ship folder — did you freeze properly?")
+            return
+
+        # Latest weights row → top K
+        w = pd.read_csv(w_path)
+        w_piv = w.pivot(index="date", columns="ticker", values="weight")
+        w_piv.index = pd.to_datetime(w_piv.index)
+        latest_dt = w_piv.index[-1]
+        latest = w_piv.iloc[-1].dropna().sort_values(ascending=False)
+        top_list = latest.head(topk).index.tolist()
+
+        col1.subheader(f"Top {topk} Weights  @  {latest_dt.date()}")
+        weights_tbl = latest.loc[top_list].rename("weight").reset_index()
+        weights_tbl["weight (%)"] = (weights_tbl["weight"] * 100).round(2)
+        col1.dataframe(weights_tbl[["ticker", "weight (%)"]])
+
+        # Reasons table (if present)
+        if r_path.exists():
+            R = pd.read_csv(r_path, parse_dates=["date"])
+            dt_reason = R["date"][R["date"] <= latest_dt].max()
+            Rd = R[R["date"] == dt_reason].copy()
+            Rd = Rd[Rd["ticker"].isin(top_list)]
+            Rd["__order__"] = Rd["ticker"].map({t:i for i,t in enumerate(top_list)})
+            Rd = Rd.sort_values("__order__")
+
+            if Rd.empty:
+                col2.info("No reasons for the latest date in this ship folder.")
+            else:
+                # Back-compat for earlier column names
+                if "ret_26_z" not in Rd.columns and "ret_120_z" in Rd.columns:
+                    Rd["ret_26_z"] = Rd["ret_120_z"]
+                if "ret_4_z" not in Rd.columns and "ret_20_z" in Rd.columns:
+                    Rd["ret_4_z"] = Rd["ret_20_z"]
+                if "vol_4_z" not in Rd.columns and "vol_20_z" in Rd.columns:
+                    Rd["vol_4_z"] = Rd["vol_20_z"]
+
+                cols = ["ticker","weight_pct","reason",
+                        "ret_52_z","ret_26_z","ret_4_z",
+                        "vol_13_z","vol_4_z","dd_1y_z","cap_hit"]
+                cols = [c for c in cols if c in Rd.columns]
+
+                view = Rd[cols].copy()
+                if "weight_pct" in view:
+                    view["weight_pct"] = view["weight_pct"].round(2)
+                    view = view.rename(columns={"weight_pct":"weight (%)"})
+                if "cap_hit" in view:
+                    view["cap_hit"] = view["cap_hit"].map({True:"(cap)", False:""})
+
+                rename_map = {
+                    "ret_52_z":"12m mom z",
+                    "ret_26_z":"6m mom z",
+                    "ret_4_z":"1m mom z",
+                    "vol_13_z":"3m vol z",
+                    "vol_4_z":"1m vol z",
+                    "dd_1y_z":"1y dd z",
+                }
+                view = view.rename(columns={k:v for k,v in rename_map.items() if k in view.columns})
+
+                col2.subheader(f"Reasons  @  {dt_reason.date()}")
+                col2.dataframe(view)
+
+                # DEV debug: show the exact bullets we will send to the model
+                if APP_MODE == "dev" and st.sidebar.checkbox("Show Ollama prompt bullets", value=False):
+                    st.code(_dbg_build_bullets(view), language="text")
+
+                # Ollama explanation button (if available)
+                if have_ollama():
+                    if st.button("Explain top holdings (Ollama)"):
+                        txt = explain_with_ollama(view, dt_reason, tag=ship_dir.name)
+                        if txt:
+                            source = "LLM" if txt.endswith("[[LLM]]") else "Fallback"
+                            txt = txt.replace(" [[LLM]]", "").replace(" [[FALLBACK]]", "")
+                            st.info(txt)
+                            st.caption(f"Explanation source: {source}")
+                else:
+                    st.caption("(Install & run Ollama, set OLLAMA_HOST / OLLAMA_MODEL to enable explanations.)")
+        else:
+            col2.info(
+                "No reasons found in ship folder. Generate with:\n"
+                f"  python -m tools.export_reasons --weights {ship_dir/'weights_rl_policy.csv'} "
+                f"--out {ship_dir/'reasons_rl_policy.csv'}"
+            )
+    else:
+        col1.info("Baselines (and RL latest in DEV) are for equity comparison; per-name weights/reasons show only in Frozen bundles.")
+
+
+# ----------------------- Main -----------------------
+def main(cfg_path):
+    st.sidebar.title("Navigation")
+    if APP_MODE == "dev":
+        st.sidebar.caption("Mode: **DEV** (debug controls visible)")
+        page = st.sidebar.radio("Go to", ["Advisor", "Data Lineage"])
+    else:
+        st.sidebar.caption("Mode: **RETAIL** (clean UI)")
+        page = st.sidebar.radio("Go to", ["Advisor"])
+
+    if page == "Advisor":
+        page_advisor()
+    else:
+        page_data_lineage()
+
+
+if __name__ == "__main__":
+    cfg_path = "config/project.yaml"
+    if "--cfg" in sys.argv:
+        idx = sys.argv.index("--cfg")
+        if idx + 1 < len(sys.argv):
+            cfg_path = sys.argv[idx + 1]
+    main(cfg_path)
+
+
+################################################################################
+
+
+# filepath: src\utils\config.py
+import yaml
+from pathlib import Path
+
+def load_cfg(path: str):
+    with open(path, "r") as f:
+        return yaml.safe_load(f)
+
+def project_root():
+    # naive root discovery: .../src/utils/config.py -> project root
+    return Path(__file__).resolve().parents[2]
+
+
+################################################################################
+
+
+# filepath: tools\build_universe_asof_2020eoy.py
+# tools/build_universe_asof_2020eoy.py
+# Build a frozen investable universe as of 2020-12-31 for fair 2021–2024 testing.
+
+import pandas as pd
+from pathlib import Path
+from src.utils.config import load_cfg, project_root
+
+ASOF = pd.Timestamp("2021-01-01")  # first test day (weekly W-FRI)
+MIN_WEEKS_HISTORY = 52             # ensure 1y history exists before ASOF 
+
+def main():
+    cfg = load_cfg("config/project.yaml")
+    root = project_root()
+
+    # Weekly prices (long MultiIndex)
+    prices_long = pd.read_parquet(root / cfg["proc_prices_path"])
+    prices_wide = prices_long["Adj Close"].unstack("ticker").sort_index()
+
+    # Find the on or before ASOF weekly date to be robust to holiday/calendar quirks.
+    idx = prices_wide.index
+    if ASOF not in idx:
+        # nearest date <= ASOF
+        prev_idx = idx[idx <= ASOF]
+        if len(prev_idx) == 0:
+            raise RuntimeError("No data on/before ASOF for weekly prices.")
+        asof_dt = prev_idx.max()
+    else:
+        asof_dt = ASOF
+
+    # 1) Names that are actually live (non-NaN) at ASOF
+    live = prices_wide.loc[asof_dt].dropna().index
+
+    # 2) require enough pre-2021 history for feature availability
+    # Count non-NaN weekly observations in the trailing window BEFORE ASOF.
+    hist = prices_wide.loc[:asof_dt].iloc[:-1]  # strict past
+    good_hist = hist.tail(MIN_WEEKS_HISTORY).notna().sum(axis=0)
+    have_min_hist = good_hist[good_hist >= MIN_WEEKS_HISTORY].index
+
+    frozen = sorted(set(live).intersection(set(have_min_hist)))
+
+    out_path = root / "config" / "universe_2020eoy.txt"
+    out_path.write_text("\n".join(frozen) + "\n")
+
+    print(f"ASOF weekly date used: {asof_dt.date()}")
+    print(f"Universe size @2020-12-31 (live at ASOF): {len(live)}")
+    print(f"Universe with >= {MIN_WEEKS_HISTORY} prior weeks: {len(have_min_hist)}")
+    print(f"Final frozen universe size: {len(frozen)}")
+    print(f"Wrote: {out_path.resolve()}")
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: tools\check_turnover_alignment.py
+from __future__ import annotations
+import argparse
+from pathlib import Path
+import pandas as pd
+
+from src.utils.config import load_cfg, project_root
+from src.backtest.engine import load_weekly_prices, first_week_of_month
+
+EPS = 1e-12
+
+def union_turn(a: pd.Series, b: pd.Series) -> float:
+    idx = a.index.union(b.index)
+    A = a.reindex(idx).fillna(0.0)
+    B = b.reindex(idx).fillna(0.0)
+    return 0.5 * (A - B).abs().sum()
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Check that non-zero weekly turnover only occurs on monthly rebalance weeks."
+    )
+    ap.add_argument("--cfg", default="config/project.yaml", help="Path to project YAML.")
+    ap.add_argument("--weights", required=True, help="Path to weights CSV to check (e.g., artifacts/ship_.../weights_rl_policy.csv).")
+    ap.add_argument("--show_last", type=int, default=12, help="How many most-recent non-zero turnover weeks to print.")
+    ap.add_argument("--export_csv", default=None, help="Optional path to write a CSV of all non-zero turnover weeks.")
+    args = ap.parse_args()
+
+    cfg = load_cfg(args.cfg)
+    root = project_root()
+
+    # 1) Load weights (weekly index expected)
+    w = pd.read_csv(args.weights, parse_dates=["date"])
+    w = w.pivot(index="date", columns="ticker", values="weight").sort_index().fillna(0.0)
+
+    # 2) Compute week-to-week union turnover
+    rows = []
+    idx = w.index
+    for d0, d1 in zip(idx[:-1], idx[1:]):
+        t = float(union_turn(w.loc[d0], w.loc[d1]))
+        if t > EPS:
+            rows.append({"from": d0, "to": d1, "turnover": t})
+
+    nz = pd.DataFrame(rows)
+    print(f"Weights file: {Path(args.weights).resolve()}")
+    print(f"Non-zero turnover weeks found: {len(nz):,}")
+
+    # 3) Compute actual monthly rebalance dates from prices (first week-of-month)
+    prices_wide = load_weekly_prices(root / cfg["proc_prices_path"])
+    rebal_dates = first_week_of_month(prices_wide.index)
+    rebal_str = set(d.strftime("%Y-%m-%d") for d in rebal_dates)
+
+    # 4) Check alignment: a turnover is considered aligned if its 'to' date is a first-week-of-month
+    if not nz.empty:
+        nz["to_str"] = nz["to"].dt.strftime("%Y-%m-%d")
+        nz["aligned_to_month_rebalance"] = nz["to_str"].isin(rebal_str)
+        misaligned = nz[~nz["aligned_to_month_rebalance"]]
+    else:
+        misaligned = pd.DataFrame(columns=["from","to","turnover","to_str","aligned_to_month_rebalance"])
+
+    # 5) Print summary
+    aligned_count = len(nz) - len(misaligned)
+    print(f"Aligned with monthly rebalances: {aligned_count:,}  |  Misaligned: {len(misaligned):,}")
+
+    if not nz.empty:
+        print("\nMost recent non-zero turnover weeks:")
+        tail = nz.tail(args.show_last).copy()
+        tail["to_is_month_rebal"] = tail["to_str"].isin(rebal_str)
+        print(tail[["from","to","turnover","to_is_month_rebal"]])
+
+    if len(misaligned):
+        print("\n Misaligned weeks (turnover not on monthly rebal date):")
+        print(misaligned[["from","to","turnover"]].head(20))  # show first 20 to keep output sane
+    else:
+        print("\n All non-zero turnover lines up with first-week-of-month rebalances.")
+
+    # 6) Optional CSV export
+    if args.export_csv:
+        out = Path(args.export_csv)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        nz.to_csv(out, index=False)
+        print(f"\nSaved all non-zero turnover rows to: {out.resolve()}")
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: tools\compare_variants_testwindow.py
+# tools/compare_variants_testwindow.py
+import pandas as pd, math, pathlib as p
+
+def metrics(path, start="2021-01-01", end="2024-12-31"):
+    df = pd.read_csv(path, parse_dates=["date"]).query("@start<=date<=@end")
+    eq = df["equity"]; r = eq.pct_change().fillna(0.0)
+    W=52; years=len(r)/W
+    ann=((1+r).prod())**(1/years)-1 if years>0 else 0.0
+    sd=float(r.std(ddof=0)); sharpe=(float(r.mean())/sd)*math.sqrt(W) if sd>0 else 0.0
+    maxdd=float((eq/eq.cummax()-1).min()); cost=float(df.get("cost",0.0).sum())
+    return ann, sharpe, maxdd, cost
+
+rows=[]
+base = p.Path("artifacts/variants")
+for tag in ["conservative","balanced","aggressive"]:
+    path = base / tag / "equity_rl_policy.csv"
+    a,s,m,c = metrics(path)
+    rows.append((tag.upper(),a,s,m,c))
+
+print("| Variant | Ann. Return | Sharpe | Max DD | Cost Drag |")
+print("|---|---:|---:|---:|---:|")
+for tag,a,s,m,c in rows:
+    print(f"| {tag} | {a:.2%} | {s:.2f} | {m:.2%} | {c:.4f} |")
+
+
+################################################################################
+
+
+# filepath: tools\export_reasons.py
+# tools/export_reasons.py
+import argparse
+from pathlib import Path
+import numpy as np
+import pandas as pd
+
+from src.utils.config import load_cfg, project_root
+from src.backtest.engine import load_weekly_prices, load_features, first_week_of_month
+
+PREFS = {
+    "ret_26": ("6m momentum", +1),
+    "ret_52": ("12m momentum", +1),   
+    "ret_4":  ("1m momentum", +1),
+    "vol_13": ("3m volatility", -1),  
+    "vol_4":  ("volatility",  -1),
+    "dd_1y":  ("1y drawdown", -1),
+}
+
+def mk_reason(z, name, prefer_dir, hi=+1.0, lo=-1.0):
+    """
+    Turn a z-score into a human phrase respecting preference direction.
+    prefer_dir = +1  -> high is good
+    prefer_dir = -1  -> low is good
+    """
+    if np.isnan(z):
+        return None
+    # high/low relative to the cross-section
+    if z >= hi:
+        if prefer_dir > 0:
+            return f"strong {name} (+{z:.1f}σ)"
+        else:
+            return f"high {name} (+{z:.1f}σ)"  # explicitly a negative signpost
+    if z <= lo:
+        if prefer_dir > 0:
+            return f"weak {name} ({z:.1f}σ)"
+        else:
+            # low is desirable when prefer_dir < 0
+            prefix = "low" if name == "volatility" else "shallow"
+            return f"{prefix} {name} ({z:.1f}σ)"
+    return None
+
+def format_reason_row(zrow: pd.Series):
+    notes = []
+    for feat, (nice, d) in PREFS.items():
+        if feat in zrow:
+            r = mk_reason(float(zrow[feat]), nice, d)
+            if r: notes.append(r)
+    return "; ".join(notes) if notes else "balanced signals"
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--weights", default="artifacts/weights_rl_policy.csv",
+                    help="Path to RL weights CSV (use variant path for frozen runs).")
+    ap.add_argument("--out", default="artifacts/reasons_rl_policy.csv",
+                    help="Where to write the reasons CSV.")
+    ap.add_argument("--topk", type=int, default=15, help="Top names per rebalance to explain.")
+    args = ap.parse_args()
+
+    cfg  = load_cfg("config/project.yaml")
+    root = project_root()
+
+    # data & features
+    prices   = load_weekly_prices(root / cfg["proc_prices_path"])
+    feats    = load_features(root / cfg["features_path"])  # index=(date,ticker)
+    rebal    = first_week_of_month(prices.index)
+
+    # weights to explain
+    w_path = root / args.weights
+    if not w_path.exists():
+        raise FileNotFoundError(f"weights file not found: {w_path}")
+    w = pd.read_csv(w_path)
+    w = w.pivot(index="date", columns="ticker", values="weight")
+    w.index = pd.to_datetime(w.index)
+
+    # optional cap from config
+    cap = float(cfg.get("weight_cap", 0.0)) or None
+
+    rows = []
+    prev_weights = None
+    for dt in rebal:
+        if dt not in w.index: 
+            continue
+        # features snapshot
+        if dt not in feats.index.get_level_values(0):
+            continue
+
+        F = feats.loc[dt]  # (tickers x features)
+        cols = [c for c in PREFS.keys() if c in F.columns]
+        if not cols:
+            continue
+
+        # z-score by cross-section (per feature)
+        Z = (F[cols] - F[cols].mean()) / (F[cols].std(ddof=0) + 1e-9)
+
+        w_dt = w.loc[dt].dropna().sort_values(ascending=False)
+        top  = w_dt.head(args.topk)
+
+        for tic, wt in top.items():
+            zrow = Z.loc[tic] if tic in Z.index else pd.Series(dtype=float)
+            reason = format_reason_row(zrow)
+
+            prev_wt = np.nan
+            if prev_weights is not None and tic in prev_weights.index:
+                prev_wt = float(prev_weights.loc[tic])
+
+            rows.append({
+                "date": dt,
+                "ticker": tic,
+                "weight": float(wt),
+                "weight_pct": float(wt)*100.0,
+                "delta_weight_pct": (float(wt) - prev_wt)*100.0 if not np.isnan(prev_wt) else np.nan,
+
+                # z-scores (write only if present; else NaN)
+                "ret_4_z":    float(zrow.get("ret_4",    np.nan)),
+                "ret_26_z":   float(zrow.get("ret_26",   np.nan)),
+                "ret_52_z":   float(zrow.get("ret_52",   np.nan)),   
+                "vol_4_z":    float(zrow.get("vol_4",    np.nan)),
+                "vol_13_z":   float(zrow.get("vol_13",   np.nan)),
+                "dd_1y_z":    float(zrow.get("dd_1y",    np.nan)),
+
+                "cap_hit":   (cap is not None and float(wt) >= cap - 1e-6),
+                "reason": reason
+            })
+
+        prev_weights = w_dt  # for delta next month
+
+    out = pd.DataFrame(rows).sort_values(["date","weight"], ascending=[True,False])
+    out_path = root / args.out
+    out.to_csv(out_path, index=False)
+    print("Saved:", out_path)
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: tools\grid_and_freeze.py
+import argparse, math, json, shutil, subprocess, sys
+from pathlib import Path
+from datetime import datetime
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+ART  = ROOT / "artifacts"
+FIGS = ROOT / "figures"
+
+def run_train(cfg_path: str, epochs: int, lr: float, cutoff: str, tau: float, lam: float, policy: str = "linear", hidden: int = 16):
+    cmd = [
+        sys.executable, "-m", "src.rl.train",
+        "--cfg", cfg_path,
+        "--epochs", str(epochs),
+        "--lr", str(lr),
+        "--train_cutoff", cutoff,
+        "--init_tau", str(tau),
+        "--risk_lambda", str(lam),
+    ]
+    if policy == "mlp":
+        cmd += ["--policy", "mlp", "--hidden", str(hidden)]
+    else:
+        cmd += ["--policy", "linear"]
+    print("\n>>>", " ".join(cmd))
+    subprocess.check_call(cmd, cwd=ROOT)
+
+def metrics_on_window(equity_csv: Path, start: str, end: str):
+    df = pd.read_csv(equity_csv, parse_dates=["date"])
+    seg = df[(df["date"] >= start) & (df["date"] <= end)]
+    if seg.empty:
+        return {"ann":0.0, "sharpe":0.0, "maxdd":0.0}
+    r = seg["equity"].pct_change().fillna(0.0)
+    W = 52.0
+    years = len(r)/W if len(r) else 0.0
+    ann = ((1+r).prod())**(1/years) - 1 if years>0 else 0.0
+    sd = float(r.std(ddof=0))
+    sh = (float(r.mean())/sd)*math.sqrt(W) if sd>0 else 0.0
+    maxdd = float((seg["equity"]/seg["equity"].cummax() - 1).min())
+    return {"ann":ann, "sharpe":sh, "maxdd":maxdd}
+
+def copy_candidate(tag: str, src_equity: Path, src_weights: Path, src_metrics: Path):
+    dst = ART / "candidates" / tag
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_equity,  dst / "equity_rl_policy.csv")
+    shutil.copy2(src_weights, dst / "weights_rl_policy.csv")
+    shutil.copy2(src_metrics, dst / "metrics_rl_policy.json")
+    return dst
+
+def pick_best(candidates_root: Path, val_start: str, val_end: str):
+    best = None
+    rows = []
+    for d in sorted(candidates_root.glob("*")):
+        eq = d / "equity_rl_policy.csv"
+        if not eq.exists(): 
+            continue
+        m = metrics_on_window(eq, val_start, val_end)
+        rows.append((d.name, m))
+        if (best is None or 
+            m["sharpe"] > best[1]["sharpe"] or 
+            (abs(m["sharpe"] - (best[1]["sharpe"])) < 1e-9 and m["maxdd"] > best[1]["maxdd"])):  # less negative is better -> higher value
+            best = (d, m)
+    # print a small leaderboard
+    print("\n=== Validation leaderboard (Sharpe desc) ===")
+    for name, m in sorted(rows, key=lambda x: (x[1]["sharpe"], -x[1]["maxdd"]), reverse=True):
+        print(f"{name:28s}  Sharpe={m['sharpe']:.3f}  Ann={m['ann']:.2%}  MaxDD={m['maxdd']:.2%}")
+    if best is None:
+        raise RuntimeError("No candidates found.")
+    print("\nChosen:", best[0].name, "=>", best[1])
+    return best
+
+def make_ship_folder(name_hint: str | None = None):
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    ship = ART / (name_hint if name_hint else f"ship_{stamp}")
+    ship.mkdir(parents=True, exist_ok=True)
+    return ship
+
+def freeze_bundle(ship: Path, winner_dir: Path):
+    # RL artifacts (winner)
+    for f in ["equity_rl_policy.csv","weights_rl_policy.csv","metrics_rl_policy.json"]:
+        shutil.copy2(winner_dir / f, ship / f)
+
+    # Baselines (if present)
+    for f in ["equity_baseline_EW.csv","equity_baseline_MOM.csv"]:
+        src = ART / f
+        if src.exists():
+            shutil.copy2(src, ship / f)
+
+    # Config + universe
+    shutil.copy2(ROOT / "config" / "project.yaml", ship / "project_frozen.yaml")
+    uni = ROOT / "config" / "universe_2020eoy.txt"
+    if uni.exists():
+        shutil.copy2(uni, ship / "universe_2020eoy.txt")
+
+    # Reasons (run against the chosen weights into ship folder)
+    weights_path = ship / "weights_rl_policy.csv"
+    reasons_path  = ship / "reasons_rl_policy.csv"
+    cmd = [sys.executable, "-m", "tools.export_reasons", "--weights", str(weights_path), "--out", str(reasons_path)]
+    print("\n>>>", " ".join(cmd))
+    subprocess.check_call(cmd, cwd=ROOT)
+
+    # Figures (generate comparison if possible; copy whatever exists)
+    try:
+        subprocess.check_call([sys.executable, "tools/plot_comparison.py"], cwd=ROOT)
+    except Exception as e:
+        print("plot_comparison.py failed or not present:", e)
+    for f in ["rl_equity.png","baseline_EW_equity.png","baseline_MOM_equity.png","compare_EW_MOM_RL.png"]:
+        src = FIGS / f
+        if src.exists():
+            shutil.copy2(src, ship / f)
+
+    # README
+    (ship / "README_ship.txt").write_text(
+        f"""Frozen baseline bundle
+        -----------------------
+        Folder: {ship.as_posix()}
+        From:   {winner_dir.name}
+
+        Includes:
+        - RL: equity_rl_policy.csv, weights_rl_policy.csv, metrics_rl_policy.json, reasons_rl_policy.csv
+        - Baselines: equity_baseline_EW.csv, equity_baseline_MOM.csv 
+        - Config snapshot: project_frozen.yaml, universe_2020eoy.txt 
+        """
+    )
+
+def main():
+    import yaml  # ensure available at file top if you prefer
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cfg", default="config/project.yaml")
+    ap.add_argument("--train_cutoff", default=None, help="If omitted, uses cfg['train_end'].")
+    ap.add_argument("--taus", nargs="+", type=float, default=[0.8, 1.0, 1.2, 1.6, 2.0])
+    ap.add_argument("--lambdas", nargs="+", type=float, default=[0.01, 0.03, 0.05, 0.07])
+    ap.add_argument("--epochs", type=int, default=120)
+    ap.add_argument("--lr", type=float, default=0.02)
+    ap.add_argument("--policy", choices=["linear", "mlp"], default="linear")
+    ap.add_argument("--hidden", type=int, default=16)
+    ap.add_argument("--val_start", default=None, help="If omitted, uses cfg['val_start'].")
+    ap.add_argument("--val_end",   default=None, help="If omitted, uses cfg['val_end'].")
+    ap.add_argument("--ship_name", default=None, help="Optional fixed folder name for the ship bundle")
+    args = ap.parse_args()
+
+    # --- read config once
+    cfg_path = ROOT / args.cfg
+    cfg = yaml.safe_load(cfg_path.read_text())
+
+    # Train cutoff: default to cfg['train_end'] (avoids training on validation)
+    train_cutoff = args.train_cutoff or cfg["train_end"]
+
+    # Validation window: default to cfg values if not provided
+    val_start = args.val_start or cfg["val_start"]
+    val_end   = args.val_end   or cfg["val_end"]
+
+    candidates_root = ART / "candidates"
+    candidates_root.mkdir(parents=True, exist_ok=True)
+
+    # 1) Run grid and stash candidates
+    for tau in args.taus:
+        for lam in args.lambdas:
+            run_train(args.cfg, args.epochs, args.lr, train_cutoff, tau, lam,
+                      policy=args.policy, hidden=args.hidden)
+            tag = f"{args.policy}_tau{str(tau).replace('.','p')}_lam{str(lam).replace('.','p')}"
+            dst = copy_candidate(tag,
+                                 ART / "equity_rl_policy.csv",
+                                 ART / "weights_rl_policy.csv",
+                                 ART / "metrics_rl_policy.json")
+            m = metrics_on_window(dst / "equity_rl_policy.csv", val_start, val_end)
+            (dst / "VAL_metrics.txt").write_text(
+                f"VAL ann={m['ann']:.2%}  Sharpe={m['sharpe']:.2f}  MaxDD={m['maxdd']:.2%}\n"
+            )
+            print(f"Saved candidate -> {dst}")
+
+    # 2) Pick best on validation
+    winner_dir, _ = pick_best(candidates_root, val_start, val_end)
+
+    # 3) Freeze ship bundle
+    ship = make_ship_folder(args.ship_name)
+    freeze_bundle(ship, winner_dir)
+
+    print("\n Done.")
+    print("  Winner:", winner_dir.name)
+    print("  Ship bundle:", ship.as_posix())
+
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: tools\infer_latest.py
+# tools/infer_latest.py
+from __future__ import annotations
+import argparse, json, sys, subprocess
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import torch
+
+from src.utils.config import load_cfg, project_root
+from src.backtest.engine import (
+    load_weekly_prices, load_features, weekly_returns, first_week_of_month,
+    portfolio_returns, equity_curve, drawdown, summarize_metrics
+)
+from src.rl.policy import SoftmaxLinearPolicy, MLPPolicy
+from src.rl.train import month_blocks, build_monthly_weights, monthly_to_weekly
+
+def main():
+    ap = argparse.ArgumentParser(description="Fast inference-only rollout (no retraining).")
+    ap.add_argument("--cfg", default="config/project.yaml")
+    ap.add_argument("--policy", choices=["linear","mlp"], default="linear")
+    ap.add_argument("--hidden", type=int, nargs="*", default=[], help="MLP hidden sizes (must match training).")
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--model_path", default=None, help="Override path to saved policy .pt")
+    ap.add_argument("--make_ship", default="ship_live", help="Optional: copy outputs into artifacts/<folder>")
+    ap.add_argument("--explain", action="store_true", help="Run tools.export_reasons on the produced weights.")
+    args = ap.parse_args()
+
+    cfg  = load_cfg(args.cfg)
+    root = project_root()
+
+    # --- load data ---
+    prices_wide   = load_weekly_prices(root / cfg["proc_prices_path"])
+    features_long = pd.read_parquet(root / cfg["features_path"])  # (date,ticker) long
+
+    rets_weekly   = weekly_returns(prices_wide)
+    rebal_dates   = first_week_of_month(prices_wide.index)
+    blocks        = month_blocks(rets_weekly, rebal_dates)
+
+    # --- create policy & load saved weights ---
+    n_features = len(cfg["features"])
+    device = torch.device(args.device)
+
+    if args.policy == "mlp":
+        policy = MLPPolicy(n_features=n_features, hidden=args.hidden or [32], init_tau=1.0).to(device)
+        default_model = root / "artifacts" / "policy_mlp.pt"
+    else:
+        policy = SoftmaxLinearPolicy(n_features=n_features, init_tau=1.0).to(device)
+        default_model = root / "artifacts" / "policy_linear.pt"
+
+    model_path = Path(args.model_path) if args.model_path else default_model
+    if not model_path.exists():
+        raise SystemExit(f"Saved model not found: {model_path} (did you add the save patch and run training?)")
+
+    state = torch.load(model_path, map_location=device)
+    policy.load_state_dict(state)
+    policy.eval()
+
+    # --- rollout monthly -> weekly weights with current data ---
+    weights_m = build_monthly_weights(policy, blocks, features_long, cfg, device)
+    weights_w = monthly_to_weekly(weights_m, prices_wide.index)
+
+    # --- simulate PnL (net of costs) ---
+    port_ret_net, cost, turnover = portfolio_returns(rets_weekly, weights_w, rebal_dates, cfg["cost_bps"])
+    eq = equity_curve(port_ret_net)
+    dd = drawdown(eq)
+    summary = summarize_metrics(port_ret_net, cost, turnover)
+
+    # --- write outputs (live) ---
+    art = root / "artifacts"
+    art.mkdir(parents=True, exist_ok=True)
+
+    w_path = art / "weights_rl_live.csv"
+    e_path = art / "equity_rl_live.csv"
+    m_path = art / "metrics_rl_live.json"
+
+    (weights_w.stack().rename("weight").reset_index()
+        .to_csv(w_path, index=False))
+    eq_df = pd.DataFrame({
+        "date": eq.index, "equity": eq.values,
+        "cost": cost.reindex(eq.index).fillna(0.0).values
+    })
+    eq_df.to_csv(e_path, index=False)
+
+    with open(m_path, "w") as f:
+        json.dump({
+            "equity_curve_csv": str(e_path).replace("\\","/"),
+            "summary": summary
+        }, f, indent=2)
+
+    print("Saved:", w_path)
+    print("Saved:", e_path)
+    print("Saved:", m_path)
+
+    # --- optional: export reasons + make a mini ship folder the app can pick up ---
+    if args.explain:
+        # run reasons against the *live* weights we just wrote
+        subprocess.check_call([
+            sys.executable, "-m", "tools.export_reasons",
+            "--weights", str(w_path), "--out", str(art / "reasons_rl_live.csv")
+        ], cwd=root)
+        print("Saved:", art / "reasons_rl_live.csv")
+
+    if args.make_ship:
+        ship = art / args.make_ship
+        ship.mkdir(parents=True, exist_ok=True)
+
+        # copy RL live as a self-contained “frozen” folder
+        (ship / "equity_rl_policy.csv").write_bytes(e_path.read_bytes())
+        (ship / "weights_rl_policy.csv").write_bytes(w_path.read_bytes())
+        (ship / "metrics_rl_policy.json").write_bytes(m_path.read_bytes())
+
+        # reasons if present
+        r_live = art / "reasons_rl_live.csv"
+        if r_live.exists():
+            (ship / "reasons_rl_policy.csv").write_bytes(r_live.read_bytes())
+
+        # baselines if present (optional)
+        for f in ["equity_baseline_EW.csv", "equity_baseline_MOM.csv"]:
+            src = art / f
+            if src.exists():
+                (ship / f).write_bytes(src.read_bytes())
+
+        # config snapshot
+        (ship / "project_frozen.yaml").write_bytes((root / "config" / "project.yaml").read_bytes())
+        print("Ship folder ready:", ship)
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: tools\list_curve_peaks.py
+# tools/list_curve_peaks.py
+import argparse
+import pathlib as p
+import sys
+import pandas as pd
+
+ART = p.Path("artifacts/curves")
+
+def summarize_one(csv_path: p.Path):
+    df = pd.read_csv(csv_path)
+    need = {"epoch", "val_sharpe", "train_sharpe"}
+    if not need.issubset(df.columns):
+        missing = ", ".join(sorted(need - set(df.columns)))
+        raise ValueError(f"{csv_path.name} missing columns: {missing}")
+
+    # row where validation Sharpe is maximal
+    i = int(df["val_sharpe"].idxmax())
+    r = df.loc[i]
+
+    return {
+        "tag": csv_path.stem,
+        "epochs": int(df["epoch"].max()),
+        "val_peak": float(r["val_sharpe"]),
+        "epoch_at_peak": int(r["epoch"]),
+        "train_at_peak": float(r["train_sharpe"]),
+        "val_last": float(df["val_sharpe"].iloc[-1]),
+        "train_last": float(df["train_sharpe"].iloc[-1]),
+    }
+
+def main():
+    ap = argparse.ArgumentParser(description="List best validation Sharpe per curve CSV.")
+    ap.add_argument("--pattern", default="*.csv",
+                    help="Glob under artifacts/curves/ (e.g. 'linear_*.csv' or 'mlp_*.csv').")
+    ap.add_argument("--top", type=int, default=0, help="Show only top N by val_peak.")
+    ap.add_argument("--save", default="", help="Optional path to save the table as CSV.")
+    args = ap.parse_args()
+
+    if not ART.exists():
+        sys.exit("No 'artifacts/curves' folder found. Run training with --log_curve 1 first.")
+
+    files = sorted(ART.glob(args.pattern))
+    if not files:
+        sys.exit(f"No curve CSVs matched pattern: {args.pattern}")
+
+    rows = []
+    for f in files:
+        try:
+            rows.append(summarize_one(f))
+        except Exception as e:
+            print(f"[skip] {f.name}: {e}", file=sys.stderr)
+
+    if not rows:
+        sys.exit("No valid curve CSVs to summarize.")
+
+    pd.options.display.float_format = "{:.4f}".format
+    tab = pd.DataFrame(rows).sort_values("val_peak", ascending=False)
+    if args.top > 0:
+        tab = tab.head(args.top)
+
+    # nice column order
+    cols = ["tag", "val_peak", "epoch_at_peak", "train_at_peak", "val_last", "train_last", "epochs"]
+    tab = tab[[c for c in cols if c in tab.columns]]
+
+    print(tab.to_string(index=False))
+
+    if args.save:
+        out = p.Path(args.save)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tab.to_csv(out, index=False)
+        print("\nSaved:", out)
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: tools\metrics_compare_multi.py
+# tools/metrics_compare_multi.py
+import math
+import pandas as pd
+from pathlib import Path
+
+START="2021-01-01"; END="2024-12-31"
+
+def metrics(path):
+    if not Path(path).exists():
+        return None
+    df = pd.read_csv(path, parse_dates=["date"])
+    df = df[(df["date"] >= START) & (df["date"] <= END)]
+    if df.empty:
+        return None
+    eq = df["equity"].astype(float)
+    r = eq.pct_change().fillna(0.0)
+    W=52
+    years=len(r)/W if len(r) else 0
+    ann=((1+r).prod())**(1/years)-1 if years>0 else 0.0
+    sd=float(r.std(ddof=0))
+    sharpe=(float(r.mean())/sd)*math.sqrt(W) if sd>0 else 0.0
+    maxdd=float((eq/eq.cummax()-1).min())
+    cost=float(df.get("cost",0.0).sum())
+    return ann, sharpe, maxdd, cost
+
+rows=[]
+for name, path in [
+    ("EW",  "artifacts/equity_baseline_EW.csv"),
+    ("MOM", "artifacts/equity_baseline_MOM.csv"),
+    ("RL Linear", "artifacts/equity_rl_linear.csv"),
+    ("RL MLP",    "artifacts/equity_rl_mlp.csv"),
+]:
+    m = metrics(path)
+    if m:
+        a,s,dd,c = m
+        rows.append((name, a, s, dd, c))
+
+print("| Strategy | Ann. Return | Sharpe | Max DD | Cost Drag |")
+print("|---|---:|---:|---:|---:|")
+for name, a, s, dd, c in rows:
+    print(f"| {name} | {a:.2%} | {s:.2f} | {dd:.2%} | {c:.4f} |")
+
+
+################################################################################
+
+
+# filepath: tools\ollama_explain_reasons.py
+# tools/ollama_explain_reasons.py
+from __future__ import annotations
+import argparse, subprocess
+from pathlib import Path
+import pandas as pd
+import textwrap
+
+def pick_date(df: pd.DataFrame, date_arg: str):
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"])
+    if date_arg.lower() == "latest":
+        d = df["date"].max()
+    else:
+        d = pd.to_datetime(date_arg)
+    day = df[df["date"] == d].copy()
+    return d, day
+
+def call_ollama(model: str, prompt: str) -> str:
+    try:
+        res = subprocess.run(
+            ["ollama", "run", model, "-p", prompt],
+            capture_output=True, text=True, check=True, timeout=180
+        )
+        return res.stdout.strip()
+    except FileNotFoundError:
+        raise SystemExit("Ollama not found. Install it and run `ollama pull llama3` first.")
+    except subprocess.CalledProcessError as e:
+        raise SystemExit(f"Ollama error: {e.stderr or e.stdout}")
+    except subprocess.TimeoutExpired:
+        return "(timeout from local model)"
+
+def build_prompt(tic: str, row: pd.Series, style: str) -> str:
+    fields = []
+    for c in ["ret_52_z","ret_26_z","ret_4_z","vol_13_z","vol_4_z","dd_1y_z"]:
+        if c in row and pd.notna(row[c]):
+            fields.append(f"{c}={row[c]:+.1f}σ")
+    feat_line = ", ".join(fields) if fields else "no z-scores available"
+    reason = str(row.get("reason","")).strip()
+    weight = row.get("weight_pct", None)
+    wtxt = f"Target weight ~{weight:.2f}%." if pd.notna(weight) else ""
+
+    if style == "retail":
+        tone = "Explain in simple, calm, retail-friendly English."
+    elif style == "advisor":
+        tone = "Explain like a professional advisor would, concise and factual."
+    else:
+        tone = "Keep it concise (2–3 sentences)."
+
+    prompt = f"""
+    You are an investment assistant. Explain briefly why the portfolio is overweight **{tic}** this month.
+
+    Signals (z-scores, cross-sectional):
+    {feat_line}
+
+    Raw notes: {reason or '(none)'}.
+    {wtxt}
+
+    Rules:
+    - {tone}
+    - Do not give financial advice or guarantees.
+    - Avoid jargon; if you must mention momentum or volatility, define it briefly.
+    - Output only 1 short paragraph (no bullets).
+    """
+    return textwrap.dedent(prompt).strip()
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--reasons", default="artifacts/reasons_rl_policy.csv",
+                    help="CSV from tools/export_reasons.py")
+    ap.add_argument("--model", default="llama3", help="Ollama model name")
+    ap.add_argument("--date", default="latest", help="'latest' or YYYY-MM-DD")
+    ap.add_argument("--limit", type=int, default=15, help="Top K tickers by weight")
+    ap.add_argument("--out", default="artifacts/explanations_llm.csv")
+    ap.add_argument("--style", default="retail", choices=["retail","advisor","plain"])
+    args = ap.parse_args()
+
+    path = Path(args.reasons)
+    if not path.exists():
+        raise SystemExit(f"Reasons CSV not found: {path}. Run tools/export_reasons first.")
+
+    df = pd.read_csv(path, parse_dates=["date"])
+    if df.empty:
+        raise SystemExit("Reasons file is empty.")
+
+    d, day = pick_date(df, args.date)
+    if day.empty:
+        raise SystemExit(f"No rows for {d.date()} in {path}")
+
+    # sort by weight_pct if present
+    if "weight_pct" in day.columns:
+        day = day.sort_values("weight_pct", ascending=False)
+    elif "weight" in day.columns:
+        day = day.sort_values("weight", ascending=False)
+    day = day.head(args.limit)
+
+    rows = []
+    for _, r in day.iterrows():
+        tic = r["ticker"]
+        prompt = build_prompt(tic, r, args.style)
+        text = call_ollama(args.model, prompt)
+        rows.append({
+            "date": d.date(),
+            "ticker": tic,
+            "weight_pct": float(r.get("weight_pct", float("nan"))),
+            "reason": r.get("reason",""),
+            "explanation": text
+        })
+        print(f"[ok] {tic}")
+
+    out_csv = Path(args.out)
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(out_csv, index=False)
+
+    # also emit a markdown version for reports
+    md = out_csv.with_suffix(".md")
+    with open(md, "w", encoding="utf-8") as f:
+        f.write(f"# LLM Explanations — {d.date()}\n\n")
+        for r in rows:
+            wtxt = f" ({r['weight_pct']:.2f}%)" if not pd.isna(r["weight_pct"]) else ""
+            f.write(f"## {r['ticker']}{wtxt}\n\n{r['explanation']}\n\n")
+    print("Saved:", out_csv, "and", md)
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: tools\plot_compare_multi.py
+# tools/plot_compare_multi.py
+import pandas as pd
+import matplotlib.pyplot as plt
+from pathlib import Path
+
+def load(path):
+    if not Path(path).exists():
+        return None
+    df = pd.read_csv(path, parse_dates=["date"])
+    df = df[(df["date"] >= "2021-01-01") & (df["date"] <= "2024-12-31")]
+    return df.set_index("date")["equity"]
+
+curves = {
+    "EW"        : load("artifacts/equity_baseline_EW.csv"),
+    "MOM"       : load("artifacts/equity_baseline_MOM.csv"),
+    "RL Linear" : load("artifacts/equity_rl_linear.csv"),
+    "RL MLP"    : load("artifacts/equity_rl_mlp.csv"),
+}
+
+ax = None
+for name, s in curves.items():
+    if s is not None:
+        ax = s.plot(ax=ax, label=name)
+if ax is None:
+    raise SystemExit("No equity files found to plot.")
+
+ax.set_title("Equity (2021–2024, net of costs)")
+ax.legend()
+plt.tight_layout()
+Path("figures").mkdir(parents=True, exist_ok=True)
+plt.savefig("figures/compare_EW_MOM_RL_LINEAR_RL_MLP.png", dpi=140)
+print("Saved: figures/compare_EW_MOM_RL_LINEAR_RL_MLP.png")
+
+
+################################################################################
+
+
+# filepath: tools\plot_comparison.py
+import pandas as pd
+import matplotlib.pyplot as plt
+
+def load(path):
+    df = pd.read_csv(path, parse_dates=["date"])
+    df = df[df["date"].between("2021-01-01","2024-12-31")]
+    return df.set_index("date")["equity"]
+
+ew  = load("artifacts/equity_baseline_EW.csv")
+mom = load("artifacts/equity_baseline_MOM.csv")
+rl  = load("artifacts/equity_rl_policy.csv")
+
+ax = ew.plot(label="EW")
+mom.plot(ax=ax, label="MOM")
+rl.plot(ax=ax, label="RL")
+ax.set_title("Equity Curves (2021–2024, net of costs)")
+ax.legend()
+plt.tight_layout()
+plt.savefig("figures/compare_EW_MOM_RL.png", dpi=140)
+print("Saved: figures/compare_EW_MOM_RL.png")
+
+
+
+################################################################################
+
+
+# filepath: tools\plot_generalization_curve.py
+# tools/plot_generalization_curve.py
+import argparse, pathlib as p
+import pandas as pd
+import matplotlib.pyplot as plt
+
+ART = p.Path("artifacts/curves")
+FIG = p.Path("figures")
+
+def pick_latest_csv():
+    cs = sorted(ART.glob("*.csv"))
+    if not cs:
+        raise SystemExit("No curve CSVs found in artifacts/curves/. Run training with --log_curve 1.")
+    return cs[-1]
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tag", default=None, help="curve tag, e.g., linear_tau1p2_lam0p05")
+    args = ap.parse_args()
+
+    csv_path = ART / f"{args.tag}.csv" if args.tag else pick_latest_csv()
+    df = pd.read_csv(csv_path)
+    if df.empty:
+        raise SystemExit(f"Empty curve CSV: {csv_path}")
+
+    # Plot Train vs Val Sharpe across epochs
+    FIG.mkdir(parents=True, exist_ok=True)
+    out = FIG / f"curve_{csv_path.stem}.png"
+
+    plt.figure(figsize=(7.5,4.5))
+    plt.plot(df["epoch"], df["train_sharpe"], label="Train Sharpe")
+    plt.plot(df["epoch"], df["val_sharpe"],   label="Val Sharpe")
+    plt.xlabel("Epoch")
+    plt.ylabel("Sharpe")
+    plt.title(f"Generalization curve — {csv_path.stem}")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(out, dpi=140)
+    print("Saved:", out)
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: tools\rl_baseline_comparison.py
+# import json, pandas as pd, math
+
+# def metrics_from_equity_csv(path, start="2021-01-01", end="2024-12-31"):
+#     df = pd.read_csv(path, parse_dates=["date"]).query("@start<=date<=@end")
+#     eq = df["equity"]; r = eq.pct_change().fillna(0.0)
+#     W=52; years=len(r)/W
+#     ann=((1+r).prod())**(1/years)-1 if years>0 else 0.0
+#     sd=float(r.std(ddof=0))
+#     sharpe=(float(r.mean())/sd)*math.sqrt(W) if sd>0 else 0.0
+#     maxdd=float((eq/eq.cummax()-1).min())
+#     cost=float(df.get("cost", 0.0).sum())
+#     return ann, sharpe, maxdd, cost
+
+# rows=[]
+# for name in ["EW","MOM","RL"]:
+#     path = f"artifacts/equity_baseline_{name}.csv" if name!="RL" else "artifacts/equity_rl_policy.csv"
+#     a,s,m,c = metrics_from_equity_csv(path)
+#     rows.append((name,a,s,m,c))
+
+# print("| Strategy | Ann. Return | Sharpe | Max DD | Cost Drag |")
+# print("|---|---:|---:|---:|---:|")
+# for name,a,s,m,c in rows:
+#     print(f"| {name} | {a:.2%} | {s:.2f} | {m:.2%} | {c:.4f} |")
+
+# tools/rl_baseline_comparison.py
+import math, sys
+from pathlib import Path
+import pandas as pd
+
+# Test window used in your report
+START = "2021-01-01"
+END   = "2024-12-31"
+
+def metrics(csv_path: Path, start=START, end=END):
+    df = pd.read_csv(csv_path, parse_dates=["date"])
+    df = df[(df["date"] >= start) & (df["date"] <= end)]
+    if df.empty:
+        return 0.0, 0.0, 0.0, 0.0
+    eq = df["equity"].astype(float)
+    r  = eq.pct_change().fillna(0.0)
+    W = 52
+    years  = len(r)/W if len(r) else 0
+    ann    = ((1+r).prod())**(1/years) - 1 if years > 0 else 0.0
+    sd     = float(r.std(ddof=0))
+    sharpe = (float(r.mean())/sd)*math.sqrt(W) if sd > 0 else 0.0
+    maxdd  = float((eq/eq.cummax() - 1).min())
+    cost   = float(df["cost"].sum()) if "cost" in df.columns else 0.0
+    return ann, sharpe, maxdd, cost
+
+def main():
+    rows = []
+    entries = [
+        ("EW",        Path("artifacts/equity_baseline_EW.csv")),
+        ("MOM",       Path("artifacts/equity_baseline_MOM.csv")),
+        ("RL (latest)", Path("artifacts/equity_rl_policy.csv")),
+        #  frozen defensive snapshot:
+        # ("RL_DEF (frozen defensive)", Path("artifacts/variants/defensive_final/equity_rl_policy.csv")),
+    ]
+
+    for name, p in entries:
+        if not p.exists():
+            print(f"[skip] {name}: not found at {p}", file=sys.stderr)
+            continue
+        a, s, m, c = metrics(p)
+        rows.append((name, a, s, m, c))
+
+    print("| Strategy | Ann. Return | Sharpe | Max DD | Cost Drag |")
+    print("|---|---:|---:|---:|---:|")
+    for name, a, s, m, c in rows:
+        print(f"| {name} | {a:.2%} | {s:.2f} | {m:.2%} | {c:.4f} |")
+
+if __name__ == "__main__":
+    main()
+
+
+
+################################################################################
+
+
+# filepath: tools\sanity_check_spy.py
+import math
+import pandas as pd
+import yfinance as yf
+from src.utils.config import load_cfg, project_root
+from src.backtest.engine import (
+    load_weekly_prices, weekly_returns, build_weights_equal_weight,
+    first_week_of_month, equity_curve
+)
+
+cfg = load_cfg("config/project.yaml"); root = project_root()
+
+# EW equity from your pipeline
+prices = load_weekly_prices(root / cfg["proc_prices_path"])   # wide weekly Adj Close
+rets   = weekly_returns(prices)
+rebal  = first_week_of_month(prices.index)
+ew_w   = build_weights_equal_weight(prices, rebal, cfg["weight_cap"])
+ew_eq  = equity_curve((ew_w.shift(1) * rets).sum(axis=1).fillna(0.0))  # Series
+
+# SPY (auto-adjusted 'Close')
+start = str(prices.index.min().date())
+end   = str(prices.index.max().date())
+spy_df = yf.download("SPY", start=start, end=end, auto_adjust=True, progress=False)
+spy_px = spy_df["Close"] if "Close" in spy_df.columns else spy_df.squeeze("columns")
+spy_w  = spy_px.resample("W-FRI").last().ffill()
+spy_eq = (1 + spy_w.pct_change().fillna(0.0)).cumprod()
+
+# Align to the same weekly dates
+idx    = ew_eq.index.intersection(spy_eq.index)
+ew_eq  = ew_eq.reindex(idx)
+spy_eq = spy_eq.reindex(idx)
+
+print("Final equity (aligned period):")
+print("  EW :", ew_eq.iloc[-1].item() if hasattr(ew_eq.iloc[-1], "item") else float(ew_eq.iloc[-1]))
+print("  SPY:", spy_eq.iloc[-1].item() if hasattr(spy_eq.iloc[-1], "item") else float(spy_eq.iloc[-1]))
+
+def metrics_from_equity(eq, start="2021-01-01", end="2024-12-31"):
+    if isinstance(eq, pd.DataFrame): eq = eq.squeeze("columns")
+    seg = eq.loc[(eq.index>=start) & (eq.index<=end)]
+    r = seg.pct_change().fillna(0.0)
+    W = 52.0
+    years = len(r)/W
+    sd = float(r.std(ddof=0))
+    ann = ((1+r).prod())**(1/years)-1 if years>0 else 0.0
+    sharpe = (float(r.mean())/sd)*math.sqrt(W) if sd>0 else 0.0
+    maxdd = float((seg/seg.cummax() - 1.0).min())
+    return ann, sharpe, maxdd
+
+for name, eq in [("EW", ew_eq), ("SPY", spy_eq)]:
+    ann, sh, dd = metrics_from_equity(eq)
+    print(f"{name} 2021–2024  ann={ann:.2%}  sharpe={sh:.2f}  maxDD={dd:.2%}")
+
+
+################################################################################
+
+
+# filepath: tools\sweep_rl.py
+import os, json, shutil, subprocess, time, yaml, sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CFG_ORIG = ROOT / "config" / "project.yaml"
+ART = ROOT / "artifacts"
+VAR = ART / "variants"; VAR.mkdir(parents=True, exist_ok=True)
+
+presets = [
+    ("conservative", {"cap":0.10, "tau":3.0, "risk":0.10, "lr":"0.02", "ep":"120"}),
+    ("balanced",     {"cap":0.10, "tau":2.0, "risk":0.05, "lr":"0.02", "ep":"120"}),
+    ("aggressive",   {"cap":0.15, "tau":1.5, "risk":0.025,"lr":"0.02", "ep":"120"}),
+]
+
+def run_one(tag, cap, tau, risk, lr, ep):
+    # Read base cfg to get the canonical train_end (so we don't leak validation)
+    cfg = yaml.safe_load(CFG_ORIG.read_text())
+    train_end = cfg["train_end"]
+
+    # Write a temp cfg overriding only weight_cap for this preset
+    cfg["weight_cap"] = cap
+    tmp_cfg = ROOT / f"config/tmp_{tag}.yaml"
+    tmp_cfg.write_text(yaml.safe_dump(cfg))
+
+    # Train using cfg['train_end'] as the cutoff
+    cmd = [
+        sys.executable, "-m", "src.rl.train", "--cfg", str(tmp_cfg),
+        "--epochs", str(ep), "--lr", str(lr),
+        "--train_cutoff", train_end,
+        "--init_tau", str(tau), "--risk_lambda", str(risk)
+    ]
+    print("\n>>>", " ".join(cmd))
+    subprocess.check_call(cmd, cwd=ROOT)
+
+    # Stash artifacts for this preset
+    outdir = VAR / tag
+    outdir.mkdir(exist_ok=True)
+    for f in ["metrics_rl_policy.json", "equity_rl_policy.csv", "weights_rl_policy.csv"]:
+        src = ART / f
+        if src.exists():
+            shutil.copy2(src, outdir / f)
+
+    # Report summary
+    m = json.load(open(outdir / "metrics_rl_policy.json"))
+    s = m["summary"]
+    print(f"{tag.upper()}: ann={s['ann_return']:.2%} sharpe={s['sharpe']:.2f} "
+          f"maxDD={s['max_dd']:.2%} cost={s['cost_drag']:.4f}")
+
+def main():
+    for tag, p in presets:
+        run_one(tag, p["cap"], p["tau"], p["risk"], p["lr"], p["ep"])
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: tools\test_window_metrics.py
+import pandas as pd, math
+
+def metrics(path, start="2021-01-01", end="2024-12-31"):
+    df = pd.read_csv(path, parse_dates=["date"]).query("@start<=date<=@end")
+    eq = df["equity"]; r = eq.pct_change().fillna(0.0)
+    W=52; years=len(r)/W
+    ann=((1+r).prod())**(1/years)-1 if years>0 else 0.0
+    sd=float(r.std(ddof=0))
+    sharpe=(float(r.mean())/sd)*math.sqrt(W) if sd>0 else 0.0
+    maxdd=float((eq/eq.cummax()-1).min())
+    cost=float(df["cost"].sum())
+    return ann, sharpe, maxdd, cost
+
+for name in ["EW","MOM"]:
+    a,s,m,c = metrics(f"artifacts/equity_baseline_{name}.csv")
+    print(f"{name} ann={a:.2%} sharpe={s:.2f} maxDD={m:.2%} costDrag={c:.4f}")
+
+
+################################################################################
+
+
+# filepath: tools\validate_latest_rl.py
+import argparse
+from pathlib import Path
+import pandas as pd
+
+from src.utils.config import load_cfg
+
+def union_turn(a: pd.Series, b: pd.Series) -> float:
+    idx = a.index.union(b.index)
+    A = a.reindex(idx).fillna(0.0)
+    B = b.reindex(idx).fillna(0.0)
+    return 0.5 * (A - B).abs().sum()
+
+def main():
+    ap = argparse.ArgumentParser(description="Validate cap/turnover on a weights CSV.")
+    ap.add_argument("--cfg", default="config/project.yaml", help="Path to project YAML.")
+    ap.add_argument("--weights", default="artifacts/weights_rl_policy.csv",
+                    help="Path to weights CSV to validate.")
+    ap.add_argument("--cap", type=float, default=None,
+                    help="Override per-name cap; if not set, read from cfg.")
+    ap.add_argument("--tcap", type=float, default=None,
+                    help="Override turnover cap; if not set, read from cfg.")
+    args = ap.parse_args()
+
+    cfg = load_cfg(args.cfg)
+    CAP  = args.cap  if args.cap  is not None else float(cfg.get("weight_cap", 0.10))
+    TCAP = args.tcap if args.tcap is not None else float(cfg.get("turnover_cap", 0.10))
+
+    w = pd.read_csv(args.weights, parse_dates=["date"])
+    w_p = w.pivot(index="date", columns="ticker", values="weight").sort_index()
+
+    last_dt = w_p.index[-1]
+    v = w_p.loc[last_dt].fillna(0.0)
+
+    print("Config:", args.cfg)
+    print("Weights file:", Path(args.weights).resolve())
+    print("Caps -> per-name:", CAP, "  turnover:", TCAP)
+    print("\nLast rebalance:", last_dt.date())
+    print("Sum of weights:", float(v.sum()))
+    print("Max weight:", float(v.max()))
+    viol = v[v > CAP + 1e-12]
+    print("Names over cap:", list(viol.index) if len(viol) else "None")
+
+    print("\nTop 15 weights:")
+    print((v.sort_values(ascending=False).head(15) * 100).round(2))
+
+    print("\nRecent union turnover (last ~6):")
+    for dt_prev, dt_curr in zip(w_p.index[-7:-1], w_p.index[-6:]):
+        t = union_turn(w_p.loc[dt_prev].fillna(0.0), w_p.loc[dt_curr].fillna(0.0))
+        status = "OK" if t <= TCAP + 1e-12 else "OVER"
+        print(f"{dt_prev.date()} → {dt_curr.date()}  turnover={t:.4f}  {status}")
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
+
+# filepath: tools\verify_universe.py
+from src.utils.config import load_cfg, project_root
+from pathlib import Path
+
+cfg = load_cfg("config/project.yaml"); root = project_root()
+uf = cfg["universe_file"]
+path = (root / uf).resolve()
+print("Config universe_file ->", uf)
+print("Resolved path       ->", path)
+tickers = [ln.strip() for ln in Path(path).read_text().splitlines() if ln.strip()]
+print("Ticker count        ->", len(tickers))
+print("First 10 tickers    ->", tickers[:10])
+
+
+################################################################################
+
+
+# filepath: tools\walk_forward.py
+# tools/walk_forward.py
+from __future__ import annotations
+import argparse, json, math, sys
+from pathlib import Path
+import pandas as pd
+import numpy as np
+import subprocess
+
+from src.utils.config import load_cfg, project_root
+from src.backtest.engine import (
+    load_weekly_prices, first_week_of_month, equity_curve, drawdown,
+    WEEKS_PER_YEAR,
+)
+
+ROOT = project_root()
+ART  = ROOT / "artifacts"
+FIGS = ROOT / "figures"
+
+def next_rebalance_after(rebal_dates: pd.Index, cutoff_ts: pd.Timestamp) -> pd.Timestamp | None:
+    later = rebal_dates[rebal_dates > cutoff_ts]
+    return later.min() if len(later) else None
+
+def metrics_from_seg(eq_seg: pd.Series, cost_seg: pd.Series):
+    r = eq_seg.pct_change().fillna(0.0)
+    years = len(r)/WEEKS_PER_YEAR if len(r) else 0.0
+    ann = ((1+r).prod())**(1/years) - 1 if years > 0 else 0.0
+    sd  = float(r.std(ddof=0))
+    sh  = (float(r.mean())/sd)*math.sqrt(WEEKS_PER_YEAR) if sd > 0 else 0.0
+    maxdd = float((eq_seg/eq_seg.cummax() - 1).min()) if len(eq_seg) else 0.0
+    cost_annual = float(cost_seg.sum()) / max(1e-9, years)
+    return {"ann_return":ann, "sharpe":sh, "max_dd":maxdd, "cost_drag":cost_annual}
+
+def run_train_once(args, cutoff_iso: str, tag: str):
+    cmd = [
+        sys.executable, "-m", "src.rl.train",
+        "--cfg", args.cfg,
+        "--epochs", str(args.epochs),
+        "--lr", str(args.lr),
+        "--train_cutoff", cutoff_iso,
+        "--init_tau", str(args.init_tau),
+        "--risk_lambda", str(args.risk_lambda),
+        "--device", args.device,
+        "--log_curve", "0",  # keep training silent here
+    ]
+    print(">>>", " ".join(cmd))
+    subprocess.check_call(cmd, cwd=ROOT)
+    # artifacts written to artifacts/equity_rl_policy.csv etc.
+
+def main():
+    ap = argparse.ArgumentParser(description="Walk-forward OOS evaluation by re-training at successive cutoffs.")
+    ap.add_argument("--cfg", default="config/project.yaml")
+    ap.add_argument("--start_cutoff", default=None, help="YYYY-MM-DD; default=val_end from cfg")
+    ap.add_argument("--end_cutoff",   default=None, help="YYYY-MM-DD; last training cutoff; default=test_end from cfg minus oos_months")
+    ap.add_argument("--step_months",  type=int, default=12, help="Months between successive retrains")
+    ap.add_argument("--oos_months",   type=int, default=12, help="OOS window length after each cutoff")
+    ap.add_argument("--epochs", type=int, default=120)
+    ap.add_argument("--lr",     type=float, default=0.02)
+    ap.add_argument("--init_tau", type=float, default=1.2)
+    ap.add_argument("--risk_lambda", type=float, default=0.05)
+    ap.add_argument("--device", default="cpu")
+    args = ap.parse_args()
+
+    cfg  = load_cfg(args.cfg)
+    root = project_root()
+
+    # Build schedule
+    prices_wide = load_weekly_prices(root / cfg["proc_prices_path"])
+    rebal_dates = first_week_of_month(prices_wide.index)
+
+    val_end  = pd.to_datetime(cfg["val_end"])
+    test_end = pd.to_datetime(cfg["test_end"])
+
+    start_cutoff = pd.to_datetime(args.start_cutoff) if args.start_cutoff else val_end
+    # ensure last cutoff leaves room for OOS window
+    end_cutoff_default = (test_end - pd.DateOffset(months=args.oos_months))
+    end_cutoff = pd.to_datetime(args.end_cutoff) if args.end_cutoff else end_cutoff_default
+
+    # Generate yearly (or step_months) cutoffs
+    cutoffs = []
+    cur = start_cutoff
+    while cur <= end_cutoff:
+        cutoffs.append(cur.normalize())
+        cur = cur + pd.DateOffset(months=args.step_months)
+
+    if not cutoffs:
+        print("No cutoffs produced. Check dates/params.")
+        return
+
+    # Storage for stitched OOS
+    all_rows = []
+    fold_summaries = []
+
+    for k, cutoff_ts in enumerate(cutoffs, 1):
+        cutoff_iso = cutoff_ts.strftime("%Y-%m-%d")
+        oos_start = next_rebalance_after(rebal_dates, cutoff_ts)
+        if oos_start is None:
+            print(f"[{cutoff_iso}] No rebalance after cutoff; stopping.")
+            break
+        oos_end = oos_start + pd.DateOffset(months=args.oos_months)
+
+        tag = f"wf_cutoff_{cutoff_ts.date()}"
+        print(f"\n=== Fold {k}: train ≤ {cutoff_iso} | OOS: {oos_start.date()} → {oos_end.date()} ===")
+        run_train_once(args, cutoff_iso, tag)
+
+        # Load the just-written equity & cost
+        eq_df = pd.read_csv(ART / "equity_rl_policy.csv", parse_dates=["date"])
+        eq_df = eq_df[(eq_df["date"] >= oos_start) & (eq_df["date"] <= oos_end)]
+        if eq_df.empty:
+            print(f"[{tag}] OOS segment empty; continuing.")
+            continue
+
+        # Metrics for this segment
+        eq_seg = eq_df.set_index("date")["equity"].astype(float)
+        cost_seg = eq_df.set_index("date")["cost"].astype(float) if "cost" in eq_df.columns else pd.Series(0.0, index=eq_seg.index)
+        ms = metrics_from_seg(eq_seg, cost_seg)
+        print(f"  OOS Sharpe={ms['sharpe']:.2f}  Ann={ms['ann_return']:.2%}  MaxDD={ms['max_dd']:.2%}  CostDrag={ms['cost_drag']:.4f}")
+        fold_summaries.append({"cutoff": cutoff_iso, "oos_start": str(oos_start.date()), "oos_end": str(oos_end.date()), **ms})
+
+        # Keep weekly returns for stitching
+        r = eq_seg.pct_change().fillna(0.0)
+        seg = pd.DataFrame({"date": r.index, "ret": r.values, "cost": cost_seg.reindex(r.index).fillna(0.0).values})
+        all_rows.append(seg)
+
+    if not all_rows:
+        print("No OOS segments collected.")
+        return
+
+    oos_all = pd.concat(all_rows, axis=0, ignore_index=True).drop_duplicates(subset=["date"]).sort_values("date")
+    oos_all["equity"] = (1.0 + oos_all["ret"]).cumprod()
+
+    outdir = ART / "walk_forward"
+    outdir.mkdir(parents=True, exist_ok=True)
+    (outdir / "wf_oos_weekly.csv").write_text(oos_all.to_csv(index=False))
+    print("Saved:", (outdir / "wf_oos_weekly.csv"))
+
+    # Aggregate metrics
+    eq_all = oos_all.set_index("date")["equity"]
+    cost_all = oos_all.set_index("date")["cost"]
+    agg = metrics_from_seg(eq_all, cost_all)
+
+    payload = {
+        "params": {
+            "step_months": args.step_months,
+            "oos_months": args.oos_months,
+            "epochs": args.epochs,
+            "lr": args.lr,
+            "init_tau": args.init_tau,
+            "risk_lambda": args.risk_lambda,
+        },
+        "folds": fold_summaries,
+        "aggregate_oos": agg,
+    }
+    with open(outdir / "wf_summary.json", "w") as f:
+        json.dump(payload, f, indent=2)
+    print("Saved:", (outdir / "wf_summary.json"))
+
+    # Optional plot
+    try:
+        import matplotlib.pyplot as plt
+        FIGS.mkdir(parents=True, exist_ok=True)
+        plt.figure(figsize=(7.5,4.5))
+        eq_all.plot()
+        plt.title("Walk-forward OOS equity (stitched)")
+        plt.ylabel("Equity")
+        plt.tight_layout()
+        out_fig = FIGS / "walk_forward_oos.png"
+        plt.savefig(out_fig, dpi=140)
+        print("Saved:", out_fig)
+    except Exception as e:
+        print("Plot failed:", e)
+
+if __name__ == "__main__":
+    main()
+
+
+################################################################################
+
