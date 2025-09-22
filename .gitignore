@@ -28,7 +28,16 @@ ENV/
 .vscode/
 
 # Project specific
-artifacts/
+artifacts/*
+!artifacts/.gitkeep
+figures/*
+!figures/.gitkeep
 *.csv
 *.png
 *.log
+
+# Keep specific configs
+!config/*.yaml
+
+# Keep example data if any
+!data/example/*.csv
